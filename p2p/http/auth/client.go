@@ -39,14 +39,24 @@ func (a *ClientPeerIDAuth) AuthenticatedDo(client *http.Client, req *http.Reques
 }
 
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
+	return a.AuthenticateServerWithRoundTripper(rt, req, "")
+}
+
+// AuthenticateServerWithRoundTripper is like AuthenticateWithRoundTripper, but
+// fails with sec.ErrPeerIDMismatch if the server is not serverID. Only the body
+// waits for the server to be verified; the method, URL and headers are sent
+// with the first request. It doesn't use cached bearer tokens, since a server
+// accepting one doesn't prove who it is. An empty serverID accepts any server.
+func (a *ClientPeerIDAuth) AuthenticateServerWithRoundTripper(rt http.RoundTripper, req *http.Request, serverID peer.ID) (peer.ID, *http.Response, error) {
 	hostname := req.Host
 	ti, hasToken := a.tm.get(hostname, a.TokenTTL)
 	handshake := handshake.PeerIDAuthHandshakeClient{
-		Hostname: hostname,
-		PrivKey:  a.PrivKey,
+		Hostname:         hostname,
+		PrivKey:          a.PrivKey,
+		ExpectedServerID: serverID,
 	}
 
-	if hasToken {
+	if hasToken && serverID == "" {
 		// We have a token. Attempt to use that, but fallback to server initiated challenge if it fails.
 		peer, resp, err := a.doWithToken(rt, req, ti)
 		switch {
@@ -95,12 +105,19 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 	maxSteps := 5 // Avoid infinite loops in case of buggy handshake. Shouldn't happen.
 	var resp *http.Response
 
+	sentBody := false
+	defer func() {
+		// The transport closes the body once it's sent. Until then, we must.
+		if !sentBody && b.body != nil {
+			b.body.Close()
+		}
+	}()
+
 	err := hs.Run()
 	if err != nil {
 		return "", nil, err
 	}
 
-	sentBody := false
 	for !hs.HandshakeDone() || !sentBody {
 		if resp != nil && resp.Body != nil {
 			// If there was a prior response, close it.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
 )
 
 type peerIDAuthClientState int
@@ -27,6 +28,8 @@ const (
 type PeerIDAuthHandshakeClient struct {
 	Hostname string
 	PrivKey  crypto.PrivKey
+	// ExpectedServerID, if set, makes Run fail when the server has another peer ID.
+	ExpectedServerID peer.ID
 
 	serverPeerID    peer.ID
 	serverPubKey    crypto.PubKey
@@ -85,6 +88,10 @@ func (h *PeerIDAuthHandshakeClient) ParseHeader(header http.Header) error {
 }
 
 func (h *PeerIDAuthHandshakeClient) Run() error {
+	// Checked here, not in ParseHeader, because callers ignore ParseHeader's error.
+	if h.ExpectedServerID != "" && h.serverPeerID != "" && h.serverPeerID != h.ExpectedServerID {
+		return sec.ErrPeerIDMismatch{Expected: h.ExpectedServerID, Actual: h.serverPeerID}
+	}
 	if h.state == peerIDAuthClientStateDone {
 		return nil
 	}

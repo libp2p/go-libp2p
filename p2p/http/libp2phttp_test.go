@@ -20,6 +20,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	host "github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
 	libp2phttp "github.com/libp2p/go-libp2p/p2p/http"
 	httpauth "github.com/libp2p/go-libp2p/p2p/http/auth"
 	httpping "github.com/libp2p/go-libp2p/p2p/http/ping"
@@ -1145,4 +1147,217 @@ func TestAuthenticatedRequest(t *testing.T) {
 			require.Equal(t, clientID.String(), string(body))
 		})
 	}
+}
+
+// TestPinnedPeerMismatchDoesNotSendBody checks that a request pinned to a peer
+// ID fails, without sending the body, when a server with another key answers.
+func TestPinnedPeerMismatchDoesNotSendBody(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+	_, pinnedPK, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	pinnedID, err := peer.IDFromPublicKey(pinnedPK)
+	require.NoError(t, err)
+
+	var (
+		mu         sync.Mutex
+		bodies     []string
+		handlerRan bool
+	)
+	auth := &httpauth.ServerPeerIDAuth{
+		PrivKey:         serverSK,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(peer.ID, http.ResponseWriter, *http.Request) {
+			mu.Lock()
+			handlerRan = true
+			mu.Unlock()
+		},
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		auth.ServeHTTP(w, r)
+	})}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := &http.Client{Transport: &libp2phttp.Host{
+		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour},
+	}}
+	target := fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", ln.Addr().(*net.TCPAddr).Port, pinnedID)
+	resp, err := client.Post(target, "text/plain", strings.NewReader("request body"))
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{""}, bodies, "the server should only get the handshake request, without the body")
+	require.False(t, handlerRan)
+	var mismatch sec.ErrPeerIDMismatch
+	require.ErrorAs(t, err, &mismatch)
+	require.Equal(t, sec.ErrPeerIDMismatch{Expected: pinnedID, Actual: serverID}, mismatch)
+}
+
+// TestPinnedPeerDoesNotReuseTokenOnNewEndpoint checks that when another server
+// takes over the address of a server we have a token for, a pinned request
+// fails without sending it the body or the token.
+func TestPinnedPeerDoesNotReuseTokenOnNewEndpoint(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	server := &http.Server{Handler: &httpauth.ServerPeerIDAuth{
+		PrivKey:         serverSK,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, _ http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+		},
+	}}
+	go server.Serve(ln)
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientAuth := &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}
+	transport := &http.Transport{}
+	client := &http.Client{Transport: &libp2phttp.Host{
+		ClientPeerIDAuth:          clientAuth,
+		DefaultClientRoundTripper: transport,
+	}}
+	target := fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", ln.Addr().(*net.TCPAddr).Port, serverID)
+
+	resp, err := client.Post(target, "text/plain", strings.NewReader("first request"))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.True(t, clientAuth.HasToken(addr))
+
+	// A plain HTTP server takes over the address. Drop the old connection, as
+	// any endpoint change would.
+	require.NoError(t, server.Close())
+	transport.CloseIdleConnections()
+	var (
+		mu     sync.Mutex
+		auths  []string
+		bodies []string
+	)
+	newLn, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	newServer := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+	})}
+	go newServer.Serve(newLn)
+	t.Cleanup(func() { newServer.Close() })
+
+	resp, err = client.Post(target, "text/plain", strings.NewReader("second request"))
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{""}, bodies, "the new server should only get the handshake request, without the body")
+	require.NotContains(t, auths[0], "bearer=")
+	require.Error(t, err)
+}
+
+// TestPinnedPeerConcurrent sends concurrent requests, half pinned to the
+// server's peer ID and half to another one. Only the first half may reach the
+// handler, each request exactly once.
+func TestPinnedPeerConcurrent(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+	_, otherPK, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	otherID, err := peer.IDFromPublicKey(otherPK)
+	require.NoError(t, err)
+
+	var (
+		mu      sync.Mutex
+		handled = make(map[string]int)
+	)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: &httpauth.ServerPeerIDAuth{
+		PrivKey:         serverSK,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, _ http.ResponseWriter, r *http.Request) {
+			b, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			mu.Lock()
+			handled[string(b)]++
+			mu.Unlock()
+		},
+	}}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := &http.Client{Transport: &libp2phttp.Host{
+		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour},
+	}}
+	targetFor := func(pinned peer.ID) string {
+		return fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", ln.Addr().(*net.TCPAddr).Port, pinned)
+	}
+
+	// Cache a token first, so pinned requests could use it.
+	resp, err := client.Post(targetFor(serverID), "text/plain", strings.NewReader("first request"))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	const n = 20
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			pinned := serverID
+			if i%2 == 1 {
+				pinned = otherID
+			}
+			resp, err := client.Post(targetFor(pinned), "text/plain", strings.NewReader(fmt.Sprintf("request %d", i)))
+			if pinned == otherID {
+				var mismatch sec.ErrPeerIDMismatch
+				assert.ErrorAs(t, err, &mismatch)
+				return
+			}
+			if assert.NoError(t, err) {
+				assert.Equal(t, serverID, libp2phttp.ServerPeerID(resp))
+				resp.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+
+	want := map[string]int{"first request": 1}
+	for i := 0; i < n; i += 2 {
+		want[fmt.Sprintf("request %d", i)] = 1
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, want, handled)
 }
