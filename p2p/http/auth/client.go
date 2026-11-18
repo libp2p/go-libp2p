@@ -40,7 +40,11 @@ func (a *ClientPeerIDAuth) AuthenticatedDo(client *http.Client, req *http.Reques
 
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
 	hostname := req.Host
-	ti, hasToken := a.tm.get(hostname, a.TokenTTL)
+	// Tokens are only reused with the endpoint they were obtained from. A bearer
+	// token doesn't authenticate the server, so sending it to a different
+	// endpoint that claims the same Host would leak it.
+	key := tokenKey{hostname: hostname, target: req.URL.Host}
+	ti, hasToken := a.tm.get(key, a.TokenTTL)
 	handshake := handshake.PeerIDAuthHandshakeClient{
 		Hostname: hostname,
 		PrivKey:  a.PrivKey,
@@ -78,7 +82,7 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to run handshake: %w", err)
 	}
-	a.tm.set(hostname, tokenInfo{
+	a.tm.set(key, tokenInfo{
 		token:      handshake.BearerToken(),
 		insertedAt: time.Now(),
 		peerID:     serverPeerID,
@@ -86,9 +90,9 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	return serverPeerID, resp, nil
 }
 
+// HasToken reports whether the client holds a token for hostname from any endpoint.
 func (a *ClientPeerIDAuth) HasToken(hostname string) bool {
-	_, hasToken := a.tm.get(hostname, a.TokenTTL)
-	return hasToken
+	return a.tm.hasHostname(hostname, a.TokenTTL)
 }
 
 func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request, b bodyMeta, hs *handshake.PeerIDAuthHandshakeClient) (peer.ID, *http.Response, error) {
@@ -189,28 +193,47 @@ type tokenInfo struct {
 	peerID     peer.ID
 }
 
-type tokenMap struct {
-	tokenMapMu sync.Mutex
-	tokenMap   map[string]tokenInfo
+// tokenKey binds a token to the Host it was issued for and the endpoint
+// (req.URL.Host) it was obtained from.
+type tokenKey struct {
+	hostname string
+	target   string
 }
 
-func (tm *tokenMap) get(hostname string, ttl time.Duration) (tokenInfo, bool) {
+type tokenMap struct {
+	tokenMapMu sync.Mutex
+	tokenMap   map[tokenKey]tokenInfo
+}
+
+func (tm *tokenMap) get(key tokenKey, ttl time.Duration) (tokenInfo, bool) {
 	tm.tokenMapMu.Lock()
 	defer tm.tokenMapMu.Unlock()
 
-	ti, ok := tm.tokenMap[hostname]
+	ti, ok := tm.tokenMap[key]
 	if ok && ttl != 0 && time.Since(ti.insertedAt) > ttl {
-		delete(tm.tokenMap, hostname)
+		delete(tm.tokenMap, key)
 		return tokenInfo{}, false
 	}
 	return ti, ok
 }
 
-func (tm *tokenMap) set(hostname string, ti tokenInfo) {
+func (tm *tokenMap) hasHostname(hostname string, ttl time.Duration) bool {
+	tm.tokenMapMu.Lock()
+	defer tm.tokenMapMu.Unlock()
+
+	for key, ti := range tm.tokenMap {
+		if key.hostname == hostname && (ttl == 0 || time.Since(ti.insertedAt) <= ttl) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tm *tokenMap) set(key tokenKey, ti tokenInfo) {
 	tm.tokenMapMu.Lock()
 	defer tm.tokenMapMu.Unlock()
 	if tm.tokenMap == nil {
-		tm.tokenMap = make(map[string]tokenInfo)
+		tm.tokenMap = make(map[tokenKey]tokenInfo)
 	}
-	tm.tokenMap[hostname] = ti
+	tm.tokenMap[key] = ti
 }

@@ -33,7 +33,8 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 	_, resp, err := client.AuthenticatedDo(ts.Client(), req)
 	require.NoError(t, err)
 	resp.Body.Close()
-	ti, ok := client.tm.get("tenant-a.example", time.Hour)
+	target := req.URL.Host
+	ti, ok := client.tm.get(tokenKey{hostname: "tenant-a.example", target: target}, time.Hour)
 	require.True(t, ok)
 
 	replay, _ := http.NewRequest("GET", ts.URL, nil)
@@ -46,7 +47,7 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 	require.NotEmpty(t, resp.Header.Get("WWW-Authenticate"), "rejection should carry a fresh challenge")
 
 	// A client holding the wrong host's token falls back to a fresh handshake.
-	client.tm.set("tenant-b.example", ti)
+	client.tm.set(tokenKey{hostname: "tenant-b.example", target: target}, ti)
 	req, _ = http.NewRequest("GET", ts.URL, nil)
 	req.Host = "tenant-b.example"
 	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
