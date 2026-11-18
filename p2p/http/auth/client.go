@@ -43,7 +43,7 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	// Tokens are only reused with the endpoint they were obtained from. A bearer
 	// token doesn't authenticate the server, so sending it to a different
 	// endpoint that claims the same Host would leak it.
-	key := tokenKey{hostname: hostname, target: req.URL.Host}
+	key := tokenKey{hostname: hostname, scheme: req.URL.Scheme, target: req.URL.Host}
 	ti, hasToken := a.tm.get(key, a.TokenTTL)
 	handshake := handshake.PeerIDAuthHandshakeClient{
 		Hostname: hostname,
@@ -194,9 +194,11 @@ type tokenInfo struct {
 }
 
 // tokenKey binds a token to the Host it was issued for and the endpoint
-// (req.URL.Host) it was obtained from.
+// (scheme and req.URL.Host) it was obtained from, so a token obtained over
+// https is never sent over plain http.
 type tokenKey struct {
 	hostname string
+	scheme   string
 	target   string
 }
 

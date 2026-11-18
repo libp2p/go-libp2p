@@ -34,7 +34,7 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	target := req.URL.Host
-	ti, ok := client.tm.get(tokenKey{hostname: "tenant-a.example", target: target}, time.Hour)
+	ti, ok := client.tm.get(tokenKey{hostname: "tenant-a.example", scheme: "http", target: target}, time.Hour)
 	require.True(t, ok)
 
 	replay, _ := http.NewRequest("GET", ts.URL, nil)
@@ -47,7 +47,7 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 	require.NotEmpty(t, resp.Header.Get("WWW-Authenticate"), "rejection should carry a fresh challenge")
 
 	// A client holding the wrong host's token falls back to a fresh handshake.
-	client.tm.set(tokenKey{hostname: "tenant-b.example", target: target}, ti)
+	client.tm.set(tokenKey{hostname: "tenant-b.example", scheme: "http", target: target}, ti)
 	req, _ = http.NewRequest("GET", ts.URL, nil)
 	req.Host = "tenant-b.example"
 	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
@@ -56,3 +56,31 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
+
+// A token obtained over https must not be sent on a plain http request to the same host.
+func TestTokenNotReusedAcrossSchemes(t *testing.T) {
+	clientKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
+	client := ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
+	client.tm.set(tokenKey{hostname: "example.com", scheme: "https", target: "example.com"}, tokenInfo{token: "secret", insertedAt: time.Now()})
+
+	var seen string
+	ts := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Get("Authorization")
+	}))
+	defer ts.Close()
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		r = r.Clone(r.Context())
+		r.URL.Host = ts.Listener.Addr().String()
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	req, _ := http.NewRequest("GET", "http://example.com/", nil)
+	_, resp, _ := client.AuthenticateWithRoundTripper(rt, req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	require.NotContains(t, seen, "secret", "https token sent over http")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
