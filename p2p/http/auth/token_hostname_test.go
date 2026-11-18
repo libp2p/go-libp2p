@@ -99,6 +99,44 @@ func TestTokenNotReusedAcrossSchemes(t *testing.T) {
 	}
 }
 
+func TestTokenMapPerHostEndpoints(t *testing.T) {
+	var tm tokenMap
+	now := time.Now()
+	a1 := tokenKey{hostname: "a.example", scheme: "https", target: "a.example"}
+	a2 := tokenKey{hostname: "a.example", scheme: "http", target: "192.0.2.1:80"}
+	b1 := tokenKey{hostname: "b.example", scheme: "https", target: "b.example"}
+	tm.set(a1, tokenInfo{token: "a1", insertedAt: now})
+	tm.set(a2, tokenInfo{token: "a2", insertedAt: now.Add(-2 * time.Hour)})
+	tm.set(b1, tokenInfo{token: "b1", insertedAt: now.Add(-2 * time.Hour)})
+
+	ti, ok := tm.get(a1, time.Hour)
+	require.True(t, ok)
+	require.Equal(t, "a1", ti.token)
+
+	// An expired endpoint is dropped without affecting the host's other endpoints.
+	_, ok = tm.get(a2, time.Hour)
+	require.False(t, ok)
+	require.True(t, tm.hasHostname("a.example", time.Hour))
+	_, ok = tm.get(a1, time.Hour)
+	require.True(t, ok)
+
+	// hasHostname honors the TTL, and a TTL of 0 never expires.
+	require.False(t, tm.hasHostname("b.example", time.Hour))
+	require.True(t, tm.hasHostname("b.example", 0))
+
+	// Once a host's last token expires, nothing is kept for it.
+	_, ok = tm.get(b1, time.Hour)
+	require.False(t, ok)
+	require.NotContains(t, tm.tokenMap, b1)
+	require.NotContains(t, tm.newest, "b.example")
+	require.False(t, tm.hasHostname("b.example", 0))
+
+	// A refreshed token makes the host usable again.
+	tm.set(b1, tokenInfo{token: "b1", insertedAt: now.Add(-2 * time.Hour)})
+	tm.set(b1, tokenInfo{token: "b1-new", insertedAt: now})
+	require.True(t, tm.hasHostname("b.example", time.Hour))
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -205,6 +205,10 @@ type tokenKey struct {
 type tokenMap struct {
 	tokenMapMu sync.Mutex
 	tokenMap   map[tokenKey]tokenInfo
+	// newest is the latest insertedAt among each hostname's tokens. Tokens are
+	// only removed once expired, so a hostname has an unexpired token exactly
+	// when its newest one is unexpired, and hasHostname needs no scan.
+	newest map[string]time.Time
 }
 
 func (tm *tokenMap) get(key tokenKey, ttl time.Duration) (tokenInfo, bool) {
@@ -214,6 +218,9 @@ func (tm *tokenMap) get(key tokenKey, ttl time.Duration) (tokenInfo, bool) {
 	ti, ok := tm.tokenMap[key]
 	if ok && ttl != 0 && time.Since(ti.insertedAt) > ttl {
 		delete(tm.tokenMap, key)
+		if time.Since(tm.newest[key.hostname]) > ttl {
+			delete(tm.newest, key.hostname)
+		}
 		return tokenInfo{}, false
 	}
 	return ti, ok
@@ -223,12 +230,8 @@ func (tm *tokenMap) hasHostname(hostname string, ttl time.Duration) bool {
 	tm.tokenMapMu.Lock()
 	defer tm.tokenMapMu.Unlock()
 
-	for key, ti := range tm.tokenMap {
-		if key.hostname == hostname && (ttl == 0 || time.Since(ti.insertedAt) <= ttl) {
-			return true
-		}
-	}
-	return false
+	t, ok := tm.newest[hostname]
+	return ok && (ttl == 0 || time.Since(t) <= ttl)
 }
 
 func (tm *tokenMap) set(key tokenKey, ti tokenInfo) {
@@ -236,6 +239,10 @@ func (tm *tokenMap) set(key tokenKey, ti tokenInfo) {
 	defer tm.tokenMapMu.Unlock()
 	if tm.tokenMap == nil {
 		tm.tokenMap = make(map[tokenKey]tokenInfo)
+		tm.newest = make(map[string]time.Time)
 	}
 	tm.tokenMap[key] = ti
+	if t, ok := tm.newest[key.hostname]; !ok || ti.insertedAt.After(t) {
+		tm.newest[key.hostname] = ti.insertedAt
+	}
 }
