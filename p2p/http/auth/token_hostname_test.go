@@ -1,8 +1,10 @@
 package httppeeridauth
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -58,27 +60,43 @@ func TestBearerTokenBoundToHostname(t *testing.T) {
 }
 
 // A token obtained over https must not be sent on a plain http request to the same host.
+// The token comes from a real handshake, so this fails if the scheme is dropped from the key.
 func TestTokenNotReusedAcrossSchemes(t *testing.T) {
+	serverKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
 	clientKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
-	client := ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
-	client.tm.set(tokenKey{hostname: "example.com", scheme: "https", target: "example.com"}, tokenInfo{token: "secret", insertedAt: time.Now()})
-
-	var seen string
-	ts := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		seen = r.Header.Get("Authorization")
-	}))
-	defer ts.Close()
-	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		r = r.Clone(r.Context())
-		r.URL.Host = ts.Listener.Addr().String()
-		return http.DefaultTransport.RoundTrip(r)
+	ts := httptest.NewTLSServer(&ServerPeerIDAuth{
+		PrivKey:  serverKey,
+		TokenTTL: time.Hour,
+		Next:     func(peer.ID, http.ResponseWriter, *http.Request) {},
 	})
-	req, _ := http.NewRequest("GET", "http://example.com/", nil)
-	_, resp, _ := client.AuthenticateWithRoundTripper(rt, req)
+	defer ts.Close()
+	tr := ts.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+
+	client := ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
+	req, _ := http.NewRequest("GET", "https://example.com/", nil)
+	_, resp, err := client.AuthenticatedDo(&http.Client{Transport: tr}, req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.True(t, client.HasToken("example.com"))
+
+	var sent []string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent = append(sent, r.Header.Get("Authorization"))
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})
+	req, _ = http.NewRequest("GET", "http://example.com/", nil)
+	_, resp, _ = client.AuthenticateWithRoundTripper(rt, req)
 	if resp != nil {
 		resp.Body.Close()
 	}
-	require.NotContains(t, seen, "secret", "https token sent over http")
+	require.NotEmpty(t, sent)
+	for _, a := range sent {
+		require.NotContains(t, a, "bearer=", "https token sent over http")
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
