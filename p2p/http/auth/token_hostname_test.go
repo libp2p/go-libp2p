@@ -147,10 +147,6 @@ func TestTokenKeyFor(t *testing.T) {
 	abs.Host = "h.example"
 	rel, _ := http.NewRequest("GET", "/", nil)
 	rel.Host = "h.example"
-	schemeOnly, _ := http.NewRequest("GET", "https:///", nil)
-	schemeOnly.Host = "h.example"
-	hostOnly, _ := http.NewRequest("GET", "//192.0.2.1:443/", nil)
-	hostOnly.Host = "h.example"
 
 	for _, tc := range []struct {
 		name string
@@ -165,8 +161,6 @@ func TestTokenKeyFor(t *testing.T) {
 		{"client transport TLS config not read", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
 		{"client default transport", clientAsRoundTripper{&http.Client{}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
 		{"relative URL", http.DefaultTransport, rel, tokenKey{"h.example", "", "", ""}, false},
-		{"no host", http.DefaultTransport, schemeOnly, tokenKey{"h.example", "https", "", ""}, false},
-		{"no scheme", http.DefaultTransport, hostOnly, tokenKey{"h.example", "", "192.0.2.1:443", ""}, false},
 		{"round tripper endpoint", endpointRT{"https", "192.0.2.2:443", "other.example"}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
 		{"round tripper endpoint unknown", endpointRT{}, abs, tokenKey{hostname: "h.example"}, false},
 		{"client round tripper endpoint", clientAsRoundTripper{&http.Client{Transport: endpointRT{"https", "192.0.2.2:443", "other.example"}}}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},

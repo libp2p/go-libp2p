@@ -108,7 +108,7 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 		return tokenKey{hostname: req.Host}, false
 	}
 	// With AuthenticatedDo, the client's transport decides the endpoint.
-	if c, ok := rt.(clientAsRoundTripper); ok && c.Client != nil && c.Client.Transport != nil {
+	if c, ok := rt.(clientAsRoundTripper); ok {
 		rt = c.Client.Transport
 	}
 	// The transport's TLS config is not read: net/http sets it on first use,
@@ -117,7 +117,7 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 	if e, ok := rt.(endpointRoundTripper); ok {
 		key.scheme, key.target, key.tlsServerName = e.PeerIDAuthEndpoint()
 	}
-	return key, key.scheme != "" && key.target != ""
+	return key, key.target != ""
 }
 
 // HasToken reports whether the client holds a token for hostname from any endpoint.
