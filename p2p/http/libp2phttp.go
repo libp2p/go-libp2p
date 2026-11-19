@@ -828,7 +828,13 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 		if r.Host == "" {
 			r.Host = r.URL.Host
 		}
-		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasToken(r.Host) {
+		// Only reuse a token obtained from this exact endpoint. Gating on the
+		// hostname alone would, once any token for the host existed, run a
+		// handshake for every http(s) request to it, which fails against an
+		// endpoint that doesn't speak peer ID auth (e.g. a public page on the
+		// same server). A request without a token for its endpoint is sent
+		// unauthenticated.
+		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasTokenForRequest(h.DefaultClientRoundTripper, r) {
 			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(h.DefaultClientRoundTripper, r)
 			if err != nil {
 				return nil, err

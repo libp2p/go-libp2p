@@ -1,7 +1,10 @@
 package libp2phttp_test
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
@@ -404,4 +407,150 @@ func TestAuthenticatedDoDoesNotForwardAuthOnMultiaddrRedirect(t *testing.T) {
 	defer mu.Unlock()
 	require.Len(t, forwarded, 1)
 	require.Empty(t, forwarded[0], "Authorization forwarded to another multiaddr")
+}
+
+// Same TLS endpoint (the standard https port) reached first by the multiaddr
+// path and then by https URL: the token obtained over the multiaddr is reused
+// for the URL request, so the authenticated handler runs and a public page on
+// the same server is served. Gating on the request's endpoint without matching
+// the two key shapes would send the URL request unauthenticated (401/empty).
+func TestHostRoundTripReusesTokenForSameEndpoint(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientID, err := peer.IDFromPrivateKey(clientSK)
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var publicAuthz []string
+	auth := &httpauth.ServerPeerIDAuth{PrivKey: serverSK, TokenTTL: time.Hour,
+		Next: func(p peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "authed:"+p.String()) }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/public", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		publicAuthz = append(publicAuthz, r.Header.Get("Authorization"))
+		mu.Unlock()
+		io.WriteString(w, "public")
+	})
+	mux.Handle("/", auth)
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			if addr == "example.com:443" {
+				return d.DialContext(ctx, network, srv.Listener.Addr().String())
+			}
+			return nil, fmt.Errorf("unexpected dial %s", addr)
+		}}
+	h := &libp2phttp.Host{DefaultClientRoundTripper: tr,
+		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}}
+	hc := &http.Client{Transport: h}
+
+	// Bootstrap over the multiaddr (tcp/443, the same endpoint as the https URL).
+	req, err := http.NewRequest("GET", fmt.Sprintf("multiaddr:/dns/example.com/tcp/443/tls/http/p2p/%s", serverID), nil)
+	require.NoError(t, err)
+	req.Host = "example.com"
+	resp, err := hc.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	// The authenticated handler is reached by https URL, with the client's peer ID.
+	resp, err = hc.Get("https://example.com/")
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "authed:"+clientID.String(), string(body))
+	require.Equal(t, serverID, libp2phttp.ServerPeerID(resp))
+
+	// A public page on the same server is served (the token reaches the same
+	// server, which is not a cross-endpoint leak).
+	resp, err = hc.Get("https://example.com/public")
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "public", string(body))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, publicAuthz, 1)
+}
+
+// A request to a different endpoint on the same host, for which no token was
+// obtained, is sent unauthenticated rather than triggering a handshake that
+// would fail against an endpoint that doesn't speak peer ID auth.
+func TestHostRoundTripUnauthenticatedForOtherEndpoint(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var otherAuthz []string
+	auth := &httpauth.ServerPeerIDAuth{PrivKey: serverSK, TokenTTL: time.Hour,
+		Next: func(_ peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "authed") }}
+	// The :8443 endpoint is a plain page that does not speak auth.
+	other := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		otherAuthz = append(otherAuthz, r.Header.Get("Authorization"))
+		mu.Unlock()
+		io.WriteString(w, "other")
+	})
+	authSrv := httptest.NewTLSServer(auth)
+	defer authSrv.Close()
+	otherSrv := httptest.NewTLSServer(other)
+	defer otherSrv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(authSrv.Certificate())
+	pool.AddCert(otherSrv.Certificate())
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			switch addr {
+			case "example.com:443":
+				return d.DialContext(ctx, network, authSrv.Listener.Addr().String())
+			case "example.com:8443":
+				return d.DialContext(ctx, network, otherSrv.Listener.Addr().String())
+			}
+			return nil, fmt.Errorf("unexpected dial %s", addr)
+		}}
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	h := &libp2phttp.Host{DefaultClientRoundTripper: tr,
+		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}}
+	hc := &http.Client{Transport: h}
+	req, err := http.NewRequest("GET", fmt.Sprintf("multiaddr:/dns/example.com/tcp/443/tls/http/p2p/%s", serverID), nil)
+	require.NoError(t, err)
+	req.Host = "example.com"
+	resp, err := hc.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	// The other endpoint (:8443) was never authenticated and holds no token.
+	// Host is the same as the token's, so only an endpoint-aware gate keeps the
+	// token off it; the hostname-wide gate would run a handshake here and fail.
+	other8443, err := http.NewRequest("GET", "https://example.com:8443/x", nil)
+	require.NoError(t, err)
+	other8443.Host = "example.com"
+	resp, err = hc.Do(other8443)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, "other", string(body))
+	require.Empty(t, libp2phttp.ServerPeerID(resp))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, otherAuthz, 1)
+	require.Empty(t, otherAuthz[0], "token must not be sent to another endpoint")
 }

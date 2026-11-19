@@ -155,11 +155,11 @@ func TestTokenKeyFor(t *testing.T) {
 		key  tokenKey
 		ok   bool
 	}{
-		{"from URL", http.DefaultTransport, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
+		{"from URL", http.DefaultTransport, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "192.0.2.1"}, true},
 		// The transport's TLS config is never read (net/http sets it on first use).
-		{"transport TLS config not read", withName, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
-		{"client transport TLS config not read", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
-		{"client default transport", clientAsRoundTripper{&http.Client{}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
+		{"transport TLS config not read", withName, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "192.0.2.1"}, true},
+		{"client transport TLS config not read", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "192.0.2.1"}, true},
+		{"client default transport", clientAsRoundTripper{&http.Client{}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "192.0.2.1"}, true},
 		{"relative URL", http.DefaultTransport, rel, tokenKey{"h.example", "", "", ""}, false},
 		{"round tripper endpoint", endpointRT{"https", "192.0.2.2:443", "other.example"}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
 		{"round tripper endpoint unknown", endpointRT{}, abs, tokenKey{hostname: "h.example"}, false},
@@ -270,3 +270,26 @@ func (e endpointRT) PeerIDAuthEndpoint() (string, string, string) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHasTokenForRequestHonorsEndpointAndTTL(t *testing.T) {
+	client := &ClientPeerIDAuth{TokenTTL: time.Hour}
+	req, _ := http.NewRequest("GET", "https://h.example/x", nil)
+	req.Host = "h.example" // Host.RoundTrip fills this in from the URL before the check
+
+	// No token yet: nothing to reuse.
+	require.False(t, client.HasTokenForRequest(http.DefaultTransport, req))
+
+	// A token for this endpoint that expired two hours ago is not reused.
+	key := tokenKey{hostname: "h.example", scheme: "https", target: "h.example:443", tlsServerName: "h.example"}
+	client.tm.set(key, tokenInfo{token: "t", insertedAt: time.Now().Add(-2 * time.Hour)})
+	require.False(t, client.HasTokenForRequest(http.DefaultTransport, req), "expired token")
+
+	// A fresh token for this endpoint is reused.
+	client.tm.set(key, tokenInfo{token: "t", insertedAt: time.Now()})
+	require.True(t, client.HasTokenForRequest(http.DefaultTransport, req))
+
+	// A token for a different endpoint (same host, plain http) is not reused.
+	httpReq, _ := http.NewRequest("GET", "http://h.example/x", nil)
+	httpReq.Host = "h.example"
+	require.False(t, client.HasTokenForRequest(http.DefaultTransport, httpReq), "different scheme")
+}

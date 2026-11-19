@@ -181,6 +181,17 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 	key := tokenKey{hostname: req.Host, scheme: req.URL.Scheme, target: req.URL.Host}
 	if e, ok := rt.(endpointRoundTripper); ok {
 		key.scheme, key.target, key.tlsServerName = e.PeerIDAuthEndpoint()
+	} else if key.target != "" {
+		// net/http dials the URL host on the scheme's default port and, for
+		// https, uses its hostname as the TLS server name. Canonicalize so a
+		// request by URL and one through a round tripper that dials the same
+		// endpoint (a multiaddr with the same host and port) share a token. A
+		// ServerName set on the transport is not read (see above), so it is not
+		// part of the key.
+		key.target = canonicalHostPort(req.URL)
+		if key.scheme == "https" {
+			key.tlsServerName = req.URL.Hostname()
+		}
 	}
 	return key, key.target != ""
 }
@@ -188,6 +199,17 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 // HasToken reports whether the client holds a token for hostname from any endpoint.
 func (a *ClientPeerIDAuth) HasToken(hostname string) bool {
 	return a.tm.hasHostname(hostname, a.TokenTTL)
+}
+
+// HasTokenForRequest reports whether the client holds a token obtained from the
+// endpoint that req would be sent to through rt. A token is only ever sent to
+// the endpoint it was obtained from, so this is the condition under which an
+// opportunistic request can be authenticated by reusing a token, rather than by
+// running a handshake against an endpoint that may not be the one authenticated.
+func (a *ClientPeerIDAuth) HasTokenForRequest(rt http.RoundTripper, req *http.Request) bool {
+	key, _ := tokenKeyFor(rt, req)
+	_, ok := a.tm.get(key, a.TokenTTL)
+	return ok
 }
 
 func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request, b bodyMeta, hs *handshake.PeerIDAuthHandshakeClient) (peer.ID, *http.Response, error) {
