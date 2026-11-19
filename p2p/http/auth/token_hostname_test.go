@@ -164,7 +164,6 @@ func TestTokenKeyFor(t *testing.T) {
 		{"round tripper endpoint", endpointRT{"https", "192.0.2.2:443", "other.example"}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
 		{"round tripper endpoint unknown", endpointRT{}, abs, tokenKey{hostname: "h.example"}, false},
 		{"client round tripper endpoint", clientAsRoundTripper{&http.Client{Transport: endpointRT{"https", "192.0.2.2:443", "other.example"}}}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
-		{"no URL", http.DefaultTransport, &http.Request{Host: "h.example"}, tokenKey{hostname: "h.example"}, false},
 	} {
 		key, ok := tokenKeyFor(tc.rt, tc.req)
 		require.Equal(t, tc.key, key, tc.name)

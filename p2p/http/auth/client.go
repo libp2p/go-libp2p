@@ -172,9 +172,6 @@ type endpointRoundTripper interface {
 // reports false when the endpoint is unknown, as with a relative URL, and the
 // token must not be reused.
 func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
-	if req.URL == nil {
-		return tokenKey{hostname: req.Host}, false
-	}
 	// With AuthenticatedDo, the client's transport decides the endpoint.
 	if c, ok := rt.(clientAsRoundTripper); ok {
 		rt = c.Client.Transport
