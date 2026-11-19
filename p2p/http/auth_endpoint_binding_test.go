@@ -554,3 +554,61 @@ func TestHostRoundTripUnauthenticatedForOtherEndpoint(t *testing.T) {
 	require.Len(t, otherAuthz, 1)
 	require.Empty(t, otherAuthz[0], "token must not be sent to another endpoint")
 }
+
+// The token is sent on a copy of the request. Left on the caller's request, it
+// would go to whatever server the app sends that request to next.
+func TestPeerIDAuthTokenNotLeftOnReusedRequest(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientID, err := peer.IDFromPrivateKey(clientSK)
+	require.NoError(t, err)
+	a := httptest.NewTLSServer(&httpauth.ServerPeerIDAuth{PrivKey: serverSK, TokenTTL: time.Hour,
+		Next: func(p peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, p.String()) }})
+	defer a.Close()
+	var mu sync.Mutex
+	var atB []string
+	b := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		atB = append(atB, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer b.Close()
+	tr := a.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		to := a.Listener.Addr().String()
+		if addr == "b.example.com:443" {
+			to = b.Listener.Addr().String()
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, to)
+	}
+	auth := &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}
+	client := &http.Client{Transport: &libp2phttp.Host{DefaultClientRoundTripper: tr, ClientPeerIDAuth: auth}}
+
+	req, err := http.NewRequest("GET", "https://a.example.com/", nil)
+	require.NoError(t, err)
+	_, resp, err := auth.AuthenticatedDo(client, req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	// The token is reused with the same server.
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, clientID.String(), string(body))
+
+	// The app sends the same request to another server.
+	req.URL.Host = "b.example.com"
+	req.Host = "b.example.com"
+	resp, err = client.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, atB, 1)
+	require.NotContains(t, atB[0], "bearer=", "token left on the request was sent to another server")
+}

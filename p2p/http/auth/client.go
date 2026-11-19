@@ -263,7 +263,9 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 var errTokenRejected = errors.New("token rejected")
 
 func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, ti tokenInfo) (peer.ID, *http.Response, error) {
-	// Try to make the request with the token
+	// Try to make the request with the token. Set it on a copy, so the token is
+	// not left on the caller's request, which may later be sent elsewhere.
+	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", ti.token)
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
