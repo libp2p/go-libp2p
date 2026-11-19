@@ -135,9 +135,11 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to run handshake: %w", err)
 	}
-	if reusable {
+	// The token is missing when the final response didn't come from the auth
+	// handler, e.g. after a redirect to another server or to a public page.
+	if token := handshake.BearerToken(); reusable && token != "" {
 		a.tm.set(key, tokenInfo{
-			token:      handshake.BearerToken(),
+			token:      token,
 			insertedAt: time.Now(),
 			peerID:     serverPeerID,
 		})

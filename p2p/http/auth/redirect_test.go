@@ -206,6 +206,66 @@ func TestAuthenticatedDoKeepsDefaultRedirectLimit(t *testing.T) {
 	require.Equal(t, 10, hits)
 }
 
+// newRedirectingOrigin starts a server whose authenticated paths reply "origin",
+// except /away, which redirects to another server, and /topub, which redirects
+// to a public page on the same server, outside the auth handler.
+func newRedirectingOrigin(t *testing.T) (*httptest.Server, peer.ID) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "other") }))
+	t.Cleanup(other.Close)
+	serverKey := mustKey(t)
+	serverID, err := peer.IDFromPrivateKey(serverKey)
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/public/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "public") })
+	mux.Handle("/", &ServerPeerIDAuth{
+		PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/away":
+				http.Redirect(w, r, other.URL, http.StatusFound)
+			case "/topub":
+				http.Redirect(w, r, "/public/x", http.StatusFound)
+			default:
+				io.WriteString(w, "origin")
+			}
+		},
+	})
+	origin := httptest.NewServer(mux)
+	t.Cleanup(origin.Close)
+	return origin, serverID
+}
+
+func authenticatedGet(t *testing.T, client *ClientPeerIDAuth, origin *httptest.Server, path string) (peer.ID, int, string) {
+	t.Helper()
+	req, err := http.NewRequest("GET", origin.URL+path, nil)
+	require.NoError(t, err)
+	id, resp, err := client.AuthenticatedDo(origin.Client(), req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return id, resp.StatusCode, string(body)
+}
+
+// When a client's first request is redirected away from the auth handler, the
+// server's bearer token is lost with the redirect response. The client must
+// not cache an empty token: the server rejects it with 400, which the client
+// never retries, so every later request to that server would fail.
+func TestAuthenticatedDoRedirectedFirstRequestKeepsClientUsable(t *testing.T) {
+	origin, serverID := newRedirectingOrigin(t)
+	for _, first := range []string{"/away", "/topub"} {
+		t.Run(first, func(t *testing.T) {
+			client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+			authenticatedGet(t, client, origin, first)
+			id, status, body := authenticatedGet(t, client, origin, "/")
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, "origin", body)
+			require.Equal(t, serverID, id)
+		})
+	}
+}
+
 func TestSameAuthEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
