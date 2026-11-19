@@ -285,27 +285,67 @@ func TestPeerIDAuthTokenBoundToNamespacedClient(t *testing.T) {
 	front.requireNoBearerToOthers(t)
 }
 
-// A stream round tripper ignores the URL host, so it reports the peer it dials.
-func TestStreamRoundTripperReportsPeerEndpoint(t *testing.T) {
-	sh, err := libp2p.New(libp2p.NoListenAddrs)
+// libp2phttp's stream round tripper ignores the URL host and dials its peer,
+// so a token from one peer must not be sent to another peer that is given the
+// same Host.
+func TestPeerIDAuthTokenNotSharedBetweenStreamPeers(t *testing.T) {
+	clientHost, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
-	defer sh.Close()
-	sk, _, err := crypto.GenerateEd25519Key(rand.Reader)
-	require.NoError(t, err)
-	id, err := peer.IDFromPrivateKey(sk)
-	require.NoError(t, err)
+	defer clientHost.Close()
 
-	h := &libp2phttp.Host{StreamHost: sh}
-	rt, err := h.NewConstrainedRoundTripper(peer.AddrInfo{ID: id,
-		Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/udp/1/quic-v1")}})
+	type server struct {
+		id         peer.ID
+		sawBearers int
+	}
+	var mu sync.Mutex
+	newServer := func() *server {
+		sh, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"))
+		require.NoError(t, err)
+		sk, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		require.NoError(t, err)
+		s := &server{id: sh.ID()}
+		auth := &httpauth.ServerPeerIDAuth{PrivKey: sk, TokenTTL: time.Hour, NoTLS: true,
+			ValidHostnameFn: func(string) bool { return true },
+			Next:            func(_ peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }}
+		h := &libp2phttp.Host{StreamHost: sh}
+		h.SetHTTPHandler("/x", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.Header.Get("Authorization"), "bearer=") {
+				mu.Lock()
+				s.sawBearers++
+				mu.Unlock()
+			}
+			auth.ServeHTTP(w, r)
+		}))
+		go h.Serve()
+		t.Cleanup(func() { h.Close(); sh.Close() })
+		require.NoError(t, clientHost.Connect(t.Context(), peer.AddrInfo{ID: sh.ID(), Addrs: sh.Addrs()}))
+		return s
+	}
+	a, b := newServer(), newServer()
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
-	e, ok := rt.(interface {
-		PeerIDAuthEndpoint() (string, string, string)
-	})
-	require.True(t, ok, "stream round tripper does not report its endpoint")
-	scheme, target, _ := e.PeerIDAuthEndpoint()
-	require.Equal(t, "libp2p-stream", scheme, "must not collide with a URL scheme")
-	require.Equal(t, id.String(), target)
+	auth := &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}
+	h := &libp2phttp.Host{StreamHost: clientHost}
+	do := func(to peer.ID) {
+		rt, err := h.NewConstrainedRoundTripper(peer.AddrInfo{ID: to})
+		require.NoError(t, err)
+		req, err := http.NewRequest("GET", "/x", nil)
+		require.NoError(t, err)
+		req.Host = "svc.example"
+		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		_, resp, err := auth.AuthenticatedDo(&http.Client{Transport: rt}, req)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	do(a.id)
+	do(a.id)
+	do(b.id)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, a.sawBearers, "token not reused with the same peer")
+	require.Zero(t, b.sawBearers, "token for one peer sent to another")
 }
 
 // AuthenticatedDo over a libp2phttp.Host with a multiaddr URL: a redirect to

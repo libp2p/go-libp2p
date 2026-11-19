@@ -1,6 +1,7 @@
 package httppeeridauth
 
 import (
+	"context"
 	"crypto/rand"
 	"io"
 	"net/http"
@@ -17,18 +18,24 @@ import (
 
 // A bearer token obtained from one endpoint must not be forwarded, by the
 // http.Client's own redirect following, to a different endpoint: another host,
-// a subdomain, the same host over plain http, or a different port.
+// a subdomain, the same host over plain http, or a different port. That holds
+// for every hop of a chain, since net/http copies the original request's
+// headers again on each one.
 func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
 	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
 
-	// A separate endpoint that records any Authorization it receives.
+	// A separate endpoint that records any Authorization it receives, and
+	// redirects /hop to itself.
 	var mu sync.Mutex
 	var leaked []string
-	sink := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		leaked = append(leaked, r.Header.Get("Authorization"))
 		mu.Unlock()
+		if r.URL.Path == "/hop" {
+			http.Redirect(w, r, "/", http.StatusFound)
+		}
 	}))
 	defer sink.Close()
 	sinkHost := sink.Listener.Addr().String()
@@ -47,7 +54,6 @@ func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
 	}
 	origin := httptest.NewServer(auth)
 	defer origin.Close()
-	originHost := origin.Listener.Addr().String()
 
 	client := ClientPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour}
 
@@ -59,8 +65,8 @@ func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
 	resp.Body.Close()
 
 	for _, target := range []string{
-		"http://" + sinkHost + "/",        // different host:port
-		"http://" + originHost + "/other", // same host, redirect stays but to non-auth path; control for reuse
+		"http://" + sinkHost + "/",    // different host:port
+		"http://" + sinkHost + "/hop", // origin -> sink -> sink
 	} {
 		mu.Lock()
 		leaked = nil
@@ -74,6 +80,7 @@ func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
 		mu.Lock()
 		got := append([]string(nil), leaked...)
 		mu.Unlock()
+		require.NotEmpty(t, got, "redirect to %s not followed", target)
 		for _, a := range got {
 			require.NotContains(t, a, "bearer=", "token forwarded to %s on redirect", target)
 		}
@@ -188,7 +195,10 @@ func TestAuthenticatedDoKeepsDefaultRedirectLimit(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 
-	req, _ := http.NewRequest("GET", origin.URL+"/loop", nil)
+	// Without the limit this loops until the deadline instead of hanging the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", origin.URL+"/loop", nil)
 	_, _, err = client.AuthenticatedDo(origin.Client(), req)
 	require.ErrorContains(t, err, "stopped after 10 redirects")
 	mu.Lock()
