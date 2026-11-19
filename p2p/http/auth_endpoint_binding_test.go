@@ -105,7 +105,11 @@ type sniFront struct {
 
 func newSNIFront(t *testing.T, serverSK crypto.PrivKey) *sniFront {
 	auth := &httpauth.ServerPeerIDAuth{PrivKey: serverSK, TokenTTL: time.Hour,
-		Next: func(peer.ID, http.ResponseWriter, *http.Request) {}}
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/dir") {
+				http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
+			}
+		}}
 	f := &sniFront{}
 	f.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		legit := r.TLS.ServerName == sniLegitHost
@@ -267,18 +271,23 @@ func TestPeerIDAuthTokenBoundToNamespacedClient(t *testing.T) {
 		require.NoError(t, err)
 		return &c
 	}
-	do := func(c *http.Client, url string) {
+	do := func(c *http.Client, url string) peer.ID {
 		req, err := http.NewRequest("GET", url, nil)
 		require.NoError(t, err)
 		req.Host = sniLegitHost
-		_, resp, err := h.ClientPeerIDAuth.AuthenticatedDo(c, req)
+		id, resp, err := h.ClientPeerIDAuth.AuthenticatedDo(c, req)
 		if err == nil {
 			resp.Body.Close()
 		}
+		return id
 	}
 	legit := client(sniLegitHost)
-	do(legit, "/")
-	do(legit, "/")
+	// The namespaced client fills in the address and path itself. That is not a
+	// redirect, and neither is leaving the server, when it redirects /dir to
+	// /dir/, so the peer ID is reported.
+	require.Equal(t, serverID, do(legit, "/dir"))
+	require.Equal(t, serverID, do(legit, "/"))
+	require.Equal(t, serverID, do(legit, "/"))
 	require.True(t, front.lastLegitUsedBearer(), "token not reused through a namespaced client")
 
 	do(client("attacker.example.com"), "https://127.0.0.1:"+front.port+"/")

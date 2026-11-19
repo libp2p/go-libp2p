@@ -92,6 +92,8 @@ func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
 func TestAuthenticatedDoKeepsTokenOnSameEndpointRedirect(t *testing.T) {
 	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverKey)
+	require.NoError(t, err)
 
 	var authedPaths []string
 	var mu sync.Mutex
@@ -121,8 +123,9 @@ func TestAuthenticatedDoKeepsTokenOnSameEndpointRedirect(t *testing.T) {
 
 	req, _ := http.NewRequest("GET", origin.URL+"/dir", nil)
 	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
-	_, resp, err = client.AuthenticatedDo(origin.Client(), req)
+	id, resp, err := client.AuthenticatedDo(origin.Client(), req)
 	require.NoError(t, err)
+	require.Equal(t, serverID, id)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -161,10 +164,11 @@ func TestAuthenticatedDoKeepsUserCheckRedirect(t *testing.T) {
 
 	req, _ := http.NewRequest("GET", origin.URL+"/r", nil)
 	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
-	_, resp, err = client.AuthenticatedDo(c, req)
+	id, resp, err := client.AuthenticatedDo(c, req)
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusFound, resp.StatusCode, "user CheckRedirect (ErrUseLastResponse) was not honored")
+	require.NotEmpty(t, id, "the redirect response itself came from the server")
 }
 
 // A server that redirects to itself forever must still be stopped after 10
@@ -207,10 +211,23 @@ func TestAuthenticatedDoKeepsDefaultRedirectLimit(t *testing.T) {
 }
 
 // newRedirectingOrigin starts a server whose authenticated paths reply "origin",
-// except /away, which redirects to another server, and /topub, which redirects
-// to a public page on the same server, outside the auth handler.
+// except /away, which redirects to another server, /away2, which does the
+// same through one more redirect on that server, /away-userinfo, which does it
+// with credentials in the URL, /topub, which redirects to a public page on the
+// same server, outside the auth handler, and /roundtrip, which goes to the other
+// server and is sent back to that public page.
 func newRedirectingOrigin(t *testing.T) (*httptest.Server, peer.ID) {
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "other") }))
+	var originURL string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hop":
+			http.Redirect(w, r, "/", http.StatusFound)
+		case "/back":
+			http.Redirect(w, r, originURL+"/public/x", http.StatusFound)
+		default:
+			io.WriteString(w, "other")
+		}
+	}))
 	t.Cleanup(other.Close)
 	serverKey := mustKey(t)
 	serverID, err := peer.IDFromPrivateKey(serverKey)
@@ -224,8 +241,15 @@ func newRedirectingOrigin(t *testing.T) (*httptest.Server, peer.ID) {
 			switch r.URL.Path {
 			case "/away":
 				http.Redirect(w, r, other.URL, http.StatusFound)
+			case "/away2":
+				http.Redirect(w, r, other.URL+"/hop", http.StatusFound)
+			case "/away-userinfo":
+				// net/http adds Basic auth for the userinfo after CheckRedirect.
+				http.Redirect(w, r, "http://x:y@"+other.Listener.Addr().String()+"/", http.StatusFound)
 			case "/topub":
 				http.Redirect(w, r, "/public/x", http.StatusFound)
+			case "/roundtrip":
+				http.Redirect(w, r, other.URL+"/back", http.StatusFound)
 			default:
 				io.WriteString(w, "origin")
 			}
@@ -233,6 +257,7 @@ func newRedirectingOrigin(t *testing.T) (*httptest.Server, peer.ID) {
 	})
 	origin := httptest.NewServer(mux)
 	t.Cleanup(origin.Close)
+	originURL = origin.URL
 	return origin, serverID
 }
 
@@ -263,6 +288,117 @@ func TestAuthenticatedDoRedirectedFirstRequestKeepsClientUsable(t *testing.T) {
 			require.Equal(t, "origin", body)
 			require.Equal(t, serverID, id)
 		})
+	}
+}
+
+// A response that comes from another server after a redirect was never
+// authenticated, so AuthenticatedDo must not report the origin's peer ID for
+// it, whether the request ran the handshake or used a cached token. A redirect
+// that stays on the endpoint keeps it.
+func TestAuthenticatedDoNoPeerIDAfterRedirectToAnotherEndpoint(t *testing.T) {
+	origin, serverID := newRedirectingOrigin(t)
+
+	fresh := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	id, _, body := authenticatedGet(t, fresh, origin, "/away")
+	require.Equal(t, "other", body)
+	require.Empty(t, id, "handshake path")
+
+	warm := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	id, _, _ = authenticatedGet(t, warm, origin, "/")
+	require.Equal(t, serverID, id)
+	id, _, body = authenticatedGet(t, warm, origin, "/away")
+	require.Equal(t, "other", body)
+	require.Empty(t, id, "cached token path")
+	id, _, body = authenticatedGet(t, warm, origin, "/away2")
+	require.Equal(t, "other", body)
+	require.Empty(t, id, "two hops on the other server")
+	id, _, body = authenticatedGet(t, warm, origin, "/away-userinfo")
+	require.Equal(t, "other", body)
+	require.Empty(t, id, "redirect with userinfo")
+	id, _, body = authenticatedGet(t, warm, origin, "/topub")
+	require.Equal(t, "public", body)
+	require.Equal(t, serverID, id, "same endpoint")
+	id, _, body = authenticatedGet(t, warm, origin, "/roundtrip")
+	require.Equal(t, "public", body)
+	require.Equal(t, serverID, id, "sent back to the endpoint")
+
+	// An app that follows redirects itself gets the origin's redirect, which
+	// the origin did send.
+	noFollow := origin.Client()
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequest("GET", origin.URL+"/away", nil)
+	require.NoError(t, err)
+	id, resp, err := warm.AuthenticatedDo(noFollow, req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, serverID, id, "redirect not followed")
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// AuthenticatedDo works with a transport that doesn't set resp.Request, e.g.
+// one that serves the request in process.
+func TestAuthenticatedDoTransportWithoutResponseRequest(t *testing.T) {
+	serverKey := mustKey(t)
+	serverID, err := peer.IDFromPrivateKey(serverKey)
+	require.NoError(t, err)
+	auth := &ServerPeerIDAuth{PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true }}
+	hc := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		auth.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})}
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	for range 2 { // handshake, then cached token
+		req, err := http.NewRequest("GET", "http://h.example/", nil)
+		require.NoError(t, err)
+		id, resp, err := client.AuthenticatedDo(hc, req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, serverID, id)
+	}
+}
+
+// AuthenticatedDo may itself run inside another client's redirect chain, as
+// the transport of an outer http.Client. Each hop is its own call and must
+// report the server that answered it.
+func TestAuthenticatedDoAsTransportOfRedirectingClient(t *testing.T) {
+	newServer := func(next func(peer.ID, http.ResponseWriter, *http.Request)) (*httptest.Server, peer.ID) {
+		k := mustKey(t)
+		id, err := peer.IDFromPrivateKey(k)
+		require.NoError(t, err)
+		s := httptest.NewServer(&ServerPeerIDAuth{PrivKey: k, TokenTTL: time.Hour, NoTLS: true,
+			ValidHostnameFn: func(string) bool { return true }, Next: next})
+		t.Cleanup(s.Close)
+		return s, id
+	}
+	b, bID := newServer(func(_ peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "b") })
+	a, aID := newServer(func(_ peer.ID, w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, b.URL, http.StatusFound) })
+
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	inner := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var got []peer.ID
+	outer := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Host == "" {
+			r.Host = r.URL.Host
+		}
+		id, resp, err := client.AuthenticatedDo(inner, r)
+		got = append(got, id)
+		return resp, err
+	})}
+	for range 2 { // handshake, then cached token
+		got = nil
+		req, err := http.NewRequest("GET", a.URL, nil)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		resp, err := outer.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, []peer.ID{aID, bID}, got)
 	}
 }
 

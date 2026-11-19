@@ -35,8 +35,16 @@ func (c clientAsRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 // It is recommended to pass in an http.Request with `GetBody` set, so that this
 // method can retry sending the request in case a previously used token has
 // expired.
+//
+// If the client follows a redirect to another endpoint, the returned peer ID is
+// empty, since the server that sent the response was not authenticated.
 func (a *ClientPeerIDAuth) AuthenticatedDo(client *http.Client, req *http.Request) (peer.ID, *http.Response, error) {
-	return a.AuthenticateWithRoundTripper(clientAsRoundTripper{dropAuthOnCrossEndpointRedirect(client)}, req)
+	var leftEndpoint bool
+	p, resp, err := a.AuthenticateWithRoundTripper(clientAsRoundTripper{dropAuthOnCrossEndpointRedirect(client, &leftEndpoint)}, req)
+	if leftEndpoint {
+		p = ""
+	}
+	return p, resp, err
 }
 
 // dropAuthOnCrossEndpointRedirect returns a shallow copy of client whose
@@ -45,23 +53,29 @@ func (a *ClientPeerIDAuth) AuthenticatedDo(client *http.Client, req *http.Reques
 // redirects to the same host and its subdomains, regardless of scheme or port,
 // which would send the token to another server (a subdomain, or the same host
 // over plain http). The client's own CheckRedirect and redirect limit are kept.
-func dropAuthOnCrossEndpointRedirect(client *http.Client) *http.Client {
+// leftEndpoint reports whether the last redirect followed went to another
+// endpoint, whose server was then never authenticated.
+func dropAuthOnCrossEndpointRedirect(client *http.Client, leftEndpoint *bool) *http.Client {
 	userCheck := client.CheckRedirect
 	guarded := *client
 	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		// via[0] is the original request; net/http never passes an empty via.
-		if !sameAuthEndpoint(via[0].URL, req.URL) {
+		same := sameAuthEndpoint(via[0].URL, req.URL)
+		if !same {
 			req.Header.Del("Authorization")
 		}
+		var err error
 		if userCheck != nil {
-			return userCheck(req, via)
+			err = userCheck(req, via)
+		} else if len(via) >= 10 {
+			// Reproduce net/http's default redirect limit, which setting
+			// CheckRedirect replaces.
+			err = errors.New("stopped after 10 redirects")
 		}
-		// Reproduce net/http's default redirect limit, which setting
-		// CheckRedirect replaces.
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+		if err == nil {
+			*leftEndpoint = !same
 		}
-		return nil
+		return err
 	}
 	return &guarded
 }
