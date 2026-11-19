@@ -1,0 +1,224 @@
+package httppeeridauth
+
+import (
+	"crypto/rand"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/stretchr/testify/require"
+)
+
+// A bearer token obtained from one endpoint must not be forwarded, by the
+// http.Client's own redirect following, to a different endpoint: another host,
+// a subdomain, the same host over plain http, or a different port.
+func TestAuthenticatedDoDoesNotLeakTokenOnRedirect(t *testing.T) {
+	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	// A separate endpoint that records any Authorization it receives.
+	var mu sync.Mutex
+	var leaked []string
+	sink := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		leaked = append(leaked, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer sink.Close()
+	sinkHost := sink.Listener.Addr().String()
+
+	// The authenticated origin. Any path under /redirect/ 302s to the sink.
+	auth := &ServerPeerIDAuth{
+		PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if to := r.URL.Query().Get("to"); to != "" {
+				http.Redirect(w, r, to, http.StatusFound)
+				return
+			}
+			io.WriteString(w, "ok")
+		},
+	}
+	origin := httptest.NewServer(auth)
+	defer origin.Close()
+	originHost := origin.Listener.Addr().String()
+
+	client := ClientPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour}
+
+	// Obtain a token for the origin.
+	warm, _ := http.NewRequest("GET", origin.URL, nil)
+	warm.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err := client.AuthenticatedDo(origin.Client(), warm)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	for _, target := range []string{
+		"http://" + sinkHost + "/",        // different host:port
+		"http://" + originHost + "/other", // same host, redirect stays but to non-auth path; control for reuse
+	} {
+		mu.Lock()
+		leaked = nil
+		mu.Unlock()
+		req, _ := http.NewRequest("GET", origin.URL+"/x?to="+url.QueryEscape(target), nil)
+		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		_, resp, err := client.AuthenticatedDo(origin.Client(), req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		mu.Lock()
+		got := append([]string(nil), leaked...)
+		mu.Unlock()
+		for _, a := range got {
+			require.NotContains(t, a, "bearer=", "token forwarded to %s on redirect", target)
+		}
+	}
+}
+
+// A redirect that stays on the same endpoint (e.g. a trailing-slash redirect)
+// must still carry the token so the request succeeds.
+func TestAuthenticatedDoKeepsTokenOnSameEndpointRedirect(t *testing.T) {
+	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	var authedPaths []string
+	var mu sync.Mutex
+	auth := &ServerPeerIDAuth{
+		PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authedPaths = append(authedPaths, r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path == "/dir" {
+				http.Redirect(w, r, "/dir/", http.StatusFound)
+				return
+			}
+			io.WriteString(w, "ok")
+		},
+	}
+	origin := httptest.NewServer(auth)
+	defer origin.Close()
+
+	client := ClientPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour}
+	warm, _ := http.NewRequest("GET", origin.URL, nil)
+	warm.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err := client.AuthenticatedDo(origin.Client(), warm)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	req, _ := http.NewRequest("GET", origin.URL+"/dir", nil)
+	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err = client.AuthenticatedDo(origin.Client(), req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", string(body))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, authedPaths, "/dir/", "same-endpoint redirect target was not authenticated")
+}
+
+// The caller's own CheckRedirect is preserved.
+func TestAuthenticatedDoKeepsUserCheckRedirect(t *testing.T) {
+	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	auth := &ServerPeerIDAuth{
+		PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/r" {
+				http.Redirect(w, r, "/dir/", http.StatusFound)
+				return
+			}
+			io.WriteString(w, "ok")
+		},
+	}
+	origin := httptest.NewServer(auth)
+	defer origin.Close()
+
+	c := origin.Client()
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := ClientPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour}
+	warm, _ := http.NewRequest("GET", origin.URL, nil)
+	warm.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err := client.AuthenticatedDo(c, warm)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	req, _ := http.NewRequest("GET", origin.URL+"/r", nil)
+	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err = client.AuthenticatedDo(c, req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusFound, resp.StatusCode, "user CheckRedirect (ErrUseLastResponse) was not honored")
+}
+
+// A server that redirects to itself forever must still be stopped after 10
+// redirects, as net/http does when no CheckRedirect is set.
+func TestAuthenticatedDoKeepsDefaultRedirectLimit(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	auth := &ServerPeerIDAuth{
+		PrivKey: mustKey(t), TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/loop" {
+				mu.Lock()
+				hits++
+				mu.Unlock()
+				http.Redirect(w, r, "/loop", http.StatusFound)
+				return
+			}
+			io.WriteString(w, "ok")
+		},
+	}
+	origin := httptest.NewServer(auth)
+	defer origin.Close()
+
+	client := ClientPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour}
+	warm, _ := http.NewRequest("GET", origin.URL, nil)
+	_, resp, err := client.AuthenticatedDo(origin.Client(), warm)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	req, _ := http.NewRequest("GET", origin.URL+"/loop", nil)
+	_, _, err = client.AuthenticatedDo(origin.Client(), req)
+	require.ErrorContains(t, err, "stopped after 10 redirects")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 10, hits)
+}
+
+func TestSameAuthEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://h.example/x", "https://h.example/y", true},
+		{"https://h.example/x", "https://h.example:443/y", true},
+		{"https://h.example/x", "http://h.example/y", false},
+		{"https://h.example/x", "https://h.example:8443/y", false},
+		{"https://h.example/x", "https://sub.h.example/y", false},
+		{"http://h.example/x", "http://h.example:80/y", true},
+		// A pure scheme downgrade on the same host and port is a different endpoint.
+		{"https://h.example:8443/x", "http://h.example:8443/y", false},
+	} {
+		ua, _ := url.Parse(tc.a)
+		ub, _ := url.Parse(tc.b)
+		require.Equal(t, tc.same, sameAuthEndpoint(ua, ub), "%s vs %s", tc.a, tc.b)
+	}
+}
+
+func mustKey(t *testing.T) crypto.PrivKey {
+	t.Helper()
+	k, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	return k
+}

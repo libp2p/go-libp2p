@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -35,7 +36,53 @@ func (c clientAsRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 // method can retry sending the request in case a previously used token has
 // expired.
 func (a *ClientPeerIDAuth) AuthenticatedDo(client *http.Client, req *http.Request) (peer.ID, *http.Response, error) {
-	return a.AuthenticateWithRoundTripper(clientAsRoundTripper{client}, req)
+	return a.AuthenticateWithRoundTripper(clientAsRoundTripper{dropAuthOnCrossEndpointRedirect(client)}, req)
+}
+
+// dropAuthOnCrossEndpointRedirect returns a shallow copy of client whose
+// CheckRedirect strips the Authorization header whenever a redirect leaves the
+// endpoint the bearer token was issued for. net/http keeps that header across
+// redirects to the same host and its subdomains, regardless of scheme or port,
+// which would send the token to another server (a subdomain, or the same host
+// over plain http). The client's own CheckRedirect and redirect limit are kept.
+func dropAuthOnCrossEndpointRedirect(client *http.Client) *http.Client {
+	userCheck := client.CheckRedirect
+	guarded := *client
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// via[0] is the original request; net/http never passes an empty via.
+		if !sameAuthEndpoint(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
+		}
+		if userCheck != nil {
+			return userCheck(req, via)
+		}
+		// Reproduce net/http's default redirect limit, which setting
+		// CheckRedirect replaces.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &guarded
+}
+
+// sameAuthEndpoint reports whether a and b are the same scheme, host and port,
+// so a bearer token obtained from a may be reused with b.
+func sameAuthEndpoint(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && canonicalHostPort(a) == canonicalHostPort(b)
+}
+
+func canonicalHostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch u.Scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return u.Hostname() + ":" + port
 }
 
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
