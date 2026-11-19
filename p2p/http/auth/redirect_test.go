@@ -209,6 +209,12 @@ func TestSameAuthEndpoint(t *testing.T) {
 		{"http://h.example/x", "http://h.example:80/y", true},
 		// A pure scheme downgrade on the same host and port is a different endpoint.
 		{"https://h.example:8443/x", "http://h.example:8443/y", false},
+		// A multiaddr URL has no host, so two of them can't be told apart.
+		{"multiaddr:/ip4/1.2.3.4/tcp/80/http", "multiaddr:/ip4/6.6.6.6/tcp/80/http", false},
+		{"multiaddr:/ip4/1.2.3.4/tcp/80/http", "multiaddr:/ip4/1.2.3.4/tcp/80/http", false},
+		// Relative URLs, as with libp2phttp's stream round tripper, which
+		// always dials the same peer.
+		{"/x", "/y", true},
 	} {
 		ua, _ := url.Parse(tc.a)
 		ub, _ := url.Parse(tc.b)

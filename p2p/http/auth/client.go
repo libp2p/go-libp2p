@@ -67,8 +67,13 @@ func dropAuthOnCrossEndpointRedirect(client *http.Client) *http.Client {
 }
 
 // sameAuthEndpoint reports whether a and b are the same scheme, host and port,
-// so a bearer token obtained from a may be reused with b.
+// so a bearer token obtained from a may be reused with b. An absolute URL
+// without a host, like a multiaddr: URL, doesn't name the server it reaches
+// in a way this can compare, so it never matches.
 func sameAuthEndpoint(a, b *url.URL) bool {
+	if a.Scheme != "" && a.Host == "" {
+		return false
+	}
 	return a.Scheme == b.Scheme && canonicalHostPort(a) == canonicalHostPort(b)
 }
 

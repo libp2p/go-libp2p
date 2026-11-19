@@ -307,3 +307,52 @@ func TestStreamRoundTripperReportsPeerEndpoint(t *testing.T) {
 	require.Equal(t, "libp2p-stream", scheme, "must not collide with a URL scheme")
 	require.Equal(t, id.String(), target)
 }
+
+// AuthenticatedDo over a libp2phttp.Host with a multiaddr URL: a redirect to
+// another multiaddr must not carry the handshake. A multiaddr URL has no host,
+// so net/http copies the Authorization header to any other multiaddr, and the
+// final handshake message could be replayed to the origin as the client.
+func TestAuthenticatedDoDoesNotForwardAuthOnMultiaddrRedirect(t *testing.T) {
+	var mu sync.Mutex
+	var forwarded []string
+	attacker := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		forwarded = append(forwarded, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer attacker.Close()
+	_, attackerPort, err := net.SplitHostPort(attacker.Listener.Addr().String())
+	require.NoError(t, err)
+
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	origin := httptest.NewServer(&httpauth.ServerPeerIDAuth{
+		PrivKey: serverSK, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "multiaddr:/ip4/127.0.0.1/tcp/"+attackerPort+"/http")
+			w.WriteHeader(http.StatusFound)
+		},
+	})
+	defer origin.Close()
+	_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+	require.NoError(t, err)
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}
+	// With a Timeout, net/http hands the Host a copy of the request, so the
+	// redirect is checked against the multiaddr URL itself.
+	hc := &http.Client{Transport: &libp2phttp.Host{}, Timeout: 10 * time.Second}
+	req, err := http.NewRequest("GET", "multiaddr:/ip4/127.0.0.1/tcp/"+originPort+"/http", nil)
+	require.NoError(t, err)
+	req.Host = origin.Listener.Addr().String()
+	_, resp, err := client.AuthenticatedDo(hc, req)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, forwarded, 1)
+	require.Empty(t, forwarded[0], "Authorization forwarded to another multiaddr")
+}
