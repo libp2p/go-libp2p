@@ -111,20 +111,13 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 	if c, ok := rt.(clientAsRoundTripper); ok && c.Client != nil && c.Client.Transport != nil {
 		rt = c.Client.Transport
 	}
-	key := tokenKey{hostname: req.Host, scheme: req.URL.Scheme, target: req.URL.Host, tlsServerName: tlsServerName(rt)}
+	// The transport's TLS config is not read: net/http sets it on first use,
+	// so reading it here would race with another request on the same transport.
+	key := tokenKey{hostname: req.Host, scheme: req.URL.Scheme, target: req.URL.Host}
 	if e, ok := rt.(endpointRoundTripper); ok {
 		key.scheme, key.target, key.tlsServerName = e.PeerIDAuthEndpoint()
 	}
 	return key, key.scheme != "" && key.target != ""
-}
-
-// tlsServerName returns the TLS server name rt sets explicitly, which takes the
-// place of the one in the URL.
-func tlsServerName(rt http.RoundTripper) string {
-	if t, ok := rt.(*http.Transport); ok && t.TLSClientConfig != nil {
-		return t.TLSClientConfig.ServerName
-	}
-	return ""
 }
 
 // HasToken reports whether the client holds a token for hostname from any endpoint.

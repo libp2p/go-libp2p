@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,8 +160,9 @@ func TestTokenKeyFor(t *testing.T) {
 		ok   bool
 	}{
 		{"from URL", http.DefaultTransport, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
-		{"transport server name", withName, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "name.example"}, true},
-		{"client server name", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "name.example"}, true},
+		// The transport's TLS config is never read (net/http sets it on first use).
+		{"transport TLS config not read", withName, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
+		{"client transport TLS config not read", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
 		{"client default transport", clientAsRoundTripper{&http.Client{}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
 		{"relative URL", http.DefaultTransport, rel, tokenKey{"h.example", "", "", ""}, false},
 		{"no host", http.DefaultTransport, schemeOnly, tokenKey{"h.example", "https", "", ""}, false},
@@ -217,6 +220,48 @@ func TestHasTokenHonorsTTL(t *testing.T) {
 	require.False(t, client.HasToken("h.example"))
 	client.TokenTTL = 0
 	require.True(t, client.HasToken("h.example"))
+}
+
+// Many goroutines share one client and one fresh transport, which net/http sets
+// up on first use. Meant to run with -race.
+func TestClientConcurrentUse(t *testing.T) {
+	serverKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
+	clientKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
+	ts := httptest.NewServer(&ServerPeerIDAuth{
+		PrivKey:         serverKey,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next:            func(peer.ID, http.ResponseWriter, *http.Request) {},
+	})
+	defer ts.Close()
+
+	client := &ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
+	httpClient := &http.Client{Transport: &http.Transport{}}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 10 {
+				host := fmt.Sprintf("h%d.example", (i+j)%4)
+				req, _ := http.NewRequest("GET", ts.URL, nil)
+				req.Host = host
+				req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+				_, resp, err := client.AuthenticatedDo(httpClient, req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+				client.HasToken(host)
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range 4 {
+		require.True(t, client.HasToken(fmt.Sprintf("h%d.example", i)))
+	}
 }
 
 type endpointRT struct{ scheme, target, tlsServerName string }

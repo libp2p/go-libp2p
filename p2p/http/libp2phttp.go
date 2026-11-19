@@ -688,6 +688,17 @@ func (rt *roundTripperForSpecificServer) PeerIDAuthEndpoint() (scheme, target, t
 	return rt.scheme, rt.targetServerAddr, rt.sni
 }
 
+// knownEndpointRoundTripper tells peer ID auth which endpoint a multiaddr request
+// goes to, since its TLS server name can differ from the URL host.
+type knownEndpointRoundTripper struct {
+	http.RoundTripper
+	scheme, target, sni string
+}
+
+func (rt knownEndpointRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.target, rt.sni
+}
+
 func (rt *roundTripperForSpecificServer) CloseIdleConnections() {
 	if rt.ownRoundtripper {
 		// Safe to close idle connections, since we own the RoundTripper. We
@@ -884,7 +895,8 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 				r.Host = u.Host
 			}
 
-			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(rt, r)
+			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}
+			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(authRT, r)
 			if err != nil {
 				return nil, err
 			}
