@@ -482,10 +482,15 @@ func (s *streamReadCloser) Close() error {
 	return s.ReadCloser.Close()
 }
 
+// streamPeerIDAuthScheme is the token-key scheme reported by stream round
+// trippers. It is not a real URL scheme, so a token bound to a peer reached
+// over a stream cannot collide with one bound to an http or https URL.
+const streamPeerIDAuthScheme = "libp2p-stream"
+
 // PeerIDAuthEndpoint reports the peer every request goes to, since this round
 // tripper ignores the host in the URL.
 func (rt *streamRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
-	return "libp2p-stream", rt.server.String(), ""
+	return streamPeerIDAuthScheme, rt.server.String(), ""
 }
 
 func (rt *streamRoundTripper) GetPeerMetadata() (PeerMeta, error) {
