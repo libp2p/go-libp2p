@@ -3,6 +3,8 @@ package httppeeridauth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -135,6 +137,96 @@ func TestTokenMapPerHostEndpoints(t *testing.T) {
 	tm.set(b1, tokenInfo{token: "b1", insertedAt: now.Add(-2 * time.Hour)})
 	tm.set(b1, tokenInfo{token: "b1-new", insertedAt: now})
 	require.True(t, tm.hasHostname("b.example", time.Hour))
+}
+
+func TestTokenKeyFor(t *testing.T) {
+	withName := &http.Transport{TLSClientConfig: &tls.Config{ServerName: "name.example"}}
+	abs, _ := http.NewRequest("GET", "https://192.0.2.1:443/", nil)
+	abs.Host = "h.example"
+	rel, _ := http.NewRequest("GET", "/", nil)
+	rel.Host = "h.example"
+	schemeOnly, _ := http.NewRequest("GET", "https:///", nil)
+	schemeOnly.Host = "h.example"
+	hostOnly, _ := http.NewRequest("GET", "//192.0.2.1:443/", nil)
+	hostOnly.Host = "h.example"
+
+	for _, tc := range []struct {
+		name string
+		rt   http.RoundTripper
+		req  *http.Request
+		key  tokenKey
+		ok   bool
+	}{
+		{"from URL", http.DefaultTransport, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
+		{"transport server name", withName, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "name.example"}, true},
+		{"client server name", clientAsRoundTripper{&http.Client{Transport: withName}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", "name.example"}, true},
+		{"client default transport", clientAsRoundTripper{&http.Client{}}, abs, tokenKey{"h.example", "https", "192.0.2.1:443", ""}, true},
+		{"relative URL", http.DefaultTransport, rel, tokenKey{"h.example", "", "", ""}, false},
+		{"no host", http.DefaultTransport, schemeOnly, tokenKey{"h.example", "https", "", ""}, false},
+		{"no scheme", http.DefaultTransport, hostOnly, tokenKey{"h.example", "", "192.0.2.1:443", ""}, false},
+		{"round tripper endpoint", endpointRT{"https", "192.0.2.2:443", "other.example"}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
+		{"round tripper endpoint unknown", endpointRT{}, abs, tokenKey{hostname: "h.example"}, false},
+		{"client round tripper endpoint", clientAsRoundTripper{&http.Client{Transport: endpointRT{"https", "192.0.2.2:443", "other.example"}}}, rel, tokenKey{"h.example", "https", "192.0.2.2:443", "other.example"}, true},
+		{"no URL", http.DefaultTransport, &http.Request{Host: "h.example"}, tokenKey{hostname: "h.example"}, false},
+	} {
+		key, ok := tokenKeyFor(tc.rt, tc.req)
+		require.Equal(t, tc.key, key, tc.name)
+		require.Equal(t, tc.ok, ok, tc.name)
+	}
+}
+
+// A round tripper that picks the endpoint without reporting it could send the
+// token anywhere, so the token is not kept.
+func TestTokenNotKeptForUnknownEndpoint(t *testing.T) {
+	serverKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
+	clientKey, _, _ := crypto.GenerateEd25519Key(rand.Reader)
+	ts := httptest.NewServer(&ServerPeerIDAuth{
+		PrivKey:         serverKey,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next:            func(peer.ID, http.ResponseWriter, *http.Request) {},
+	})
+	defer ts.Close()
+	var sent []string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent = append(sent, r.Header.Get("Authorization"))
+		r = r.Clone(r.Context())
+		r.URL.Scheme, r.URL.Host = "http", ts.Listener.Addr().String()
+		return http.DefaultTransport.RoundTrip(r)
+	})
+
+	client := ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
+	for range 2 {
+		req, _ := http.NewRequest("GET", "/", nil)
+		req.Host = "h.example"
+		_, resp, err := client.AuthenticateWithRoundTripper(rt, req)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	require.False(t, client.HasToken("h.example"))
+	for _, a := range sent {
+		require.NotContains(t, a, "bearer=")
+	}
+}
+
+func TestHasTokenHonorsTTL(t *testing.T) {
+	client := ClientPeerIDAuth{TokenTTL: time.Hour}
+	client.tm.set(tokenKey{hostname: "h.example", scheme: "https", target: "h.example"},
+		tokenInfo{token: "t", insertedAt: time.Now().Add(-2 * time.Hour)})
+	require.False(t, client.HasToken("h.example"))
+	client.TokenTTL = 0
+	require.True(t, client.HasToken("h.example"))
+}
+
+type endpointRT struct{ scheme, target, tlsServerName string }
+
+func (e endpointRT) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("not used")
+}
+
+func (e endpointRT) PeerIDAuthEndpoint() (string, string, string) {
+	return e.scheme, e.target, e.tlsServerName
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

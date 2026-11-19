@@ -482,6 +482,12 @@ func (s *streamReadCloser) Close() error {
 	return s.ReadCloser.Close()
 }
 
+// PeerIDAuthEndpoint reports the peer every request goes to, since this round
+// tripper ignores the host in the URL.
+func (rt *streamRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return "libp2p-stream", rt.server.String(), ""
+}
+
 func (rt *streamRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	ctx := context.Background()
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(WellKnownRequestTimeout))
@@ -676,6 +682,12 @@ func (rt *roundTripperForSpecificServer) RoundTrip(r *http.Request) (*http.Respo
 	return rt.RoundTripper.RoundTrip(r)
 }
 
+// PeerIDAuthEndpoint reports where every request goes, so that peer ID auth
+// tokens are only reused with this endpoint.
+func (rt *roundTripperForSpecificServer) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.targetServerAddr, rt.sni
+}
+
 func (rt *roundTripperForSpecificServer) CloseIdleConnections() {
 	if rt.ownRoundtripper {
 		// Safe to close idle connections, since we own the RoundTripper. We
@@ -706,6 +718,17 @@ func (rt *namespacedRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	}
 
 	return nil, fmt.Errorf("can not get peer protocol map. Inner roundtripper does not implement GetPeerMetadata")
+}
+
+// PeerIDAuthEndpoint reports the endpoint of the wrapped round tripper. It is
+// empty if that is unknown, so peer ID auth tokens are not reused.
+func (rt *namespacedRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	if e, ok := rt.RoundTripper.(interface {
+		PeerIDAuthEndpoint() (string, string, string)
+	}); ok {
+		return e.PeerIDAuthEndpoint()
+	}
+	return "", "", ""
 }
 
 // RoundTrip implements http.RoundTripper.

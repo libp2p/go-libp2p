@@ -42,8 +42,9 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	hostname := req.Host
 	// Tokens are only reused with the endpoint they were obtained from. A bearer
 	// token doesn't authenticate the server, so sending it to a different
-	// endpoint that claims the same Host would leak it.
-	key := tokenKey{hostname: hostname, scheme: req.URL.Scheme, target: req.URL.Host}
+	// endpoint that claims the same Host would leak it. Tokens are only stored
+	// for a known endpoint, so a request without one never gets a token.
+	key, reusable := tokenKeyFor(rt, req)
 	ti, hasToken := a.tm.get(key, a.TokenTTL)
 	handshake := handshake.PeerIDAuthHandshakeClient{
 		Hostname: hostname,
@@ -82,12 +83,48 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to run handshake: %w", err)
 	}
-	a.tm.set(key, tokenInfo{
-		token:      handshake.BearerToken(),
-		insertedAt: time.Now(),
-		peerID:     serverPeerID,
-	})
+	if reusable {
+		a.tm.set(key, tokenInfo{
+			token:      handshake.BearerToken(),
+			insertedAt: time.Now(),
+			peerID:     serverPeerID,
+		})
+	}
 	return serverPeerID, resp, nil
+}
+
+// endpointRoundTripper is implemented by round trippers that pick the endpoint
+// themselves instead of taking it from req.URL, like libp2phttp's constrained
+// round trippers.
+type endpointRoundTripper interface {
+	PeerIDAuthEndpoint() (scheme, target, tlsServerName string)
+}
+
+// tokenKeyFor returns the key for a token used with req sent through rt. It
+// reports false when the endpoint is unknown, as with a relative URL, and the
+// token must not be reused.
+func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
+	if req.URL == nil {
+		return tokenKey{hostname: req.Host}, false
+	}
+	// With AuthenticatedDo, the client's transport decides the endpoint.
+	if c, ok := rt.(clientAsRoundTripper); ok && c.Client != nil && c.Client.Transport != nil {
+		rt = c.Client.Transport
+	}
+	key := tokenKey{hostname: req.Host, scheme: req.URL.Scheme, target: req.URL.Host, tlsServerName: tlsServerName(rt)}
+	if e, ok := rt.(endpointRoundTripper); ok {
+		key.scheme, key.target, key.tlsServerName = e.PeerIDAuthEndpoint()
+	}
+	return key, key.scheme != "" && key.target != ""
+}
+
+// tlsServerName returns the TLS server name rt sets explicitly, which takes the
+// place of the one in the URL.
+func tlsServerName(rt http.RoundTripper) string {
+	if t, ok := rt.(*http.Transport); ok && t.TLSClientConfig != nil {
+		return t.TLSClientConfig.ServerName
+	}
+	return ""
 }
 
 // HasToken reports whether the client holds a token for hostname from any endpoint.
@@ -194,12 +231,13 @@ type tokenInfo struct {
 }
 
 // tokenKey binds a token to the Host it was issued for and the endpoint
-// (scheme and req.URL.Host) it was obtained from, so a token obtained over
-// https is never sent over plain http.
+// (scheme, req.URL.Host and TLS server name) it was obtained from, so a token
+// obtained over https is not reused for a plain http request.
 type tokenKey struct {
-	hostname string
-	scheme   string
-	target   string
+	hostname      string
+	scheme        string
+	target        string
+	tlsServerName string
 }
 
 type tokenMap struct {
