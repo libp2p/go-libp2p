@@ -104,6 +104,21 @@ func canonicalHostPort(u *url.URL) string {
 	return u.Hostname() + ":" + port
 }
 
+// AuthenticateWithRoundTripper runs the peer ID auth handshake if needed, sending
+// req through rt, and reuses a previously obtained bearer token only with the
+// endpoint the token was obtained from. That endpoint is identified from rt and req.
+//
+// A bearer token does not authenticate the server, so it must never be sent to a
+// different endpoint that merely claims the same Host. When rt chooses the endpoint
+// itself instead of taking it from req.URL (for example a round tripper for a
+// specific server, or one dialing a multiaddr with its own TLS server name), it
+// reports that endpoint through an unexported method,
+// PeerIDAuthEndpoint() (scheme, target, tlsServerName string), and the token is keyed
+// on it. A wrapper that embeds http.RoundTripper (such as struct{ http.RoundTripper })
+// does not forward that method, so the key falls back to req.URL: two endpoints that
+// share an ip:port and Host but differ only in TLS server name then look the same, and
+// a token from one can be reused with the other. A wrapper that must keep tokens
+// endpoint-scoped should forward PeerIDAuthEndpoint from the round tripper it wraps.
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
 	hostname := req.Host
 	// Tokens are only reused with the endpoint they were obtained from. A bearer
@@ -119,7 +134,7 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 
 	if hasToken {
 		// We have a token. Attempt to use that, but fallback to server initiated challenge if it fails.
-		peer, resp, err := a.doWithToken(rt, req, ti)
+		peer, resp, err := a.doWithToken(rt, req, key, ti)
 		switch {
 		case err == nil:
 			return peer, resp, nil
@@ -262,7 +277,7 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 
 var errTokenRejected = errors.New("token rejected")
 
-func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, ti tokenInfo) (peer.ID, *http.Response, error) {
+func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, key tokenKey, ti tokenInfo) (peer.ID, *http.Response, error) {
 	// Try to make the request with the token. Set it on a copy, so the token is
 	// not left on the caller's request, which may later be sent elsewhere.
 	req = req.Clone(req.Context())
@@ -275,10 +290,19 @@ func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, 
 		// our token is still valid
 		return ti.peerID, resp, nil
 	}
+	// The server rejected the cached token (expired, or no longer accepted). Drop
+	// it from the cache so it is not replayed. On the retry path below the fresh
+	// handshake would overwrite it anyway; the delete matters when we can't retry
+	// (GetBody is nil), where it stops every later request to this endpoint from
+	// re-sending a token the server already refused and failing the same way.
+	a.tm.delete(key)
 	if req.GetBody == nil {
-		// We can't retry this request even if we wanted to.
-		// Return the response and an error
-		return "", resp, errors.New("expired token. Couldn't run handshake because req.GetBody is nil")
+		// We can't retry this request, since there is no body to resend. Close the
+		// challenge response so it isn't leaked, and report the failure. The token
+		// has been evicted, so the caller's next request to this endpoint runs a
+		// fresh handshake instead of replaying the rejected token.
+		resp.Body.Close()
+		return "", nil, errors.New("expired token. Couldn't run handshake because req.GetBody is nil")
 	}
 	resp.Body.Close()
 
@@ -344,6 +368,18 @@ func (tm *tokenMap) get(key tokenKey, ttl time.Duration) (tokenInfo, bool) {
 		return tokenInfo{}, false
 	}
 	return ti, ok
+}
+
+// delete removes the token for key, e.g. after the server rejected it. The
+// hostname's newest timestamp is deliberately left in place: like get, which only
+// clears newest when it has itself expired, delete avoids the scan of every key for
+// the hostname that recomputing newest would need. newest is only an upper bound
+// read by hasHostname (HasToken); it self-heals when the hostname's next token is
+// set and otherwise falls away by TTL.
+func (tm *tokenMap) delete(key tokenKey) {
+	tm.tokenMapMu.Lock()
+	defer tm.tokenMapMu.Unlock()
+	delete(tm.tokenMap, key)
 }
 
 func (tm *tokenMap) hasHostname(hostname string, ttl time.Duration) bool {
