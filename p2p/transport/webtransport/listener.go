@@ -175,6 +175,25 @@ func (l *listener) httpHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	qconn, ok := r.Context().Value(connKey{}).(*quic.Conn)
+	if !ok {
+		log.Error("missing conn from context")
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	// A QUIC connection carries exactly one libp2p connection and one resource
+	// manager scope. Claim it here, so that any further session on it is
+	// refused: the scope may be in use by the first session, or already released.
+	l.mx.Lock()
+	nconn, ok := l.pendingConns[qconn]
+	delete(l.pendingConns, qconn)
+	l.mx.Unlock()
+	if !ok {
+		log.Debug("rejecting session on a connection that already had one or timed out", "remote_addr", r.RemoteAddr)
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+
 	connScope, err := network.UnwrapConnManagementScope(r.Context())
 	if err != nil {
 		connScope = nil
@@ -187,17 +206,22 @@ func (l *listener) httpHandler(w http.ResponseWriter, r *http.Request) {
 		connScope, err = l.transport.rcmgr.OpenConnection(network.DirInbound, false, remoteMultiaddr)
 		if err != nil {
 			log.Debug("resource manager blocked incoming connection", "addr", r.RemoteAddr, "error", err)
+			// No scope to release. The handshake timeout closes the connection.
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 	}
-	err = l.httpHandlerWithConnScope(w, r, connScope)
+	err = l.httpHandlerWithConnScope(w, r, connScope, qconn, nconn)
 	if err != nil {
+		// The scope is released, so the connection must go with it. Leaving it
+		// open would let the peer start another session that nothing accounts for.
+		_ = nconn.StopHandshakeTimeout()
 		connScope.Done()
+		qconn.CloseWithError(1, "")
 	}
 }
 
-func (l *listener) httpHandlerWithConnScope(w http.ResponseWriter, r *http.Request, connScope network.ConnManagementScope) error {
+func (l *listener) httpHandlerWithConnScope(w http.ResponseWriter, r *http.Request, connScope network.ConnManagementScope, qconn *quic.Conn, nconn *negotiatingConn) error {
 	sess, err := l.server.Upgrade(w, r)
 	if err != nil {
 		log.Debug("upgrade failed", "error", err)
@@ -227,23 +251,6 @@ func (l *listener) httpHandlerWithConnScope(w http.ResponseWriter, r *http.Reque
 		return err
 	}
 
-	connVal := r.Context().Value(connKey{})
-	if connVal == nil {
-		log.Error("missing conn from context")
-		sess.CloseWithError(1, "")
-		return errors.New("invalid context")
-	}
-	qconn := connVal.(*quic.Conn)
-
-	l.mx.Lock()
-	nconn, ok := l.pendingConns[qconn]
-	delete(l.pendingConns, qconn)
-	l.mx.Unlock()
-	if !ok {
-		log.Debug("handshake timed out", "remote_addr", r.RemoteAddr)
-		sess.CloseWithError(1, "")
-		return errTimeout
-	}
 	if err := nconn.StopHandshakeTimeout(); err != nil {
 		log.Debug("handshake timed out", "remote_addr", r.RemoteAddr)
 		sess.CloseWithError(1, "")
