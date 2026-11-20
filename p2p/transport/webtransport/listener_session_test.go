@@ -53,8 +53,7 @@ func sessionTestSetup(t *testing.T) (tpt.Listener, peer.ID, *countingRcmgr, *qui
 	require.NoError(t, err)
 	t.Cleanup(func() { cm.Close() })
 	rcmgr := &countingRcmgr{}
-	// A long handshake timeout, so that it never closes a connection in these tests.
-	tr, err := New(key, nil, cm, nil, rcmgr, WithHandshakeTimeout(time.Minute))
+	tr, err := New(key, nil, cm, nil, rcmgr)
 	require.NoError(t, err)
 	t.Cleanup(func() { tr.(interface{ Close() error }).Close() })
 	ln, err := tr.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1/webtransport"))
@@ -100,6 +99,7 @@ func TestFailedSessionClosesConnection(t *testing.T) {
 	_, err = str.Write([]byte{0, 4, 'j', 'u', 'n', 'k'}) // not a Noise handshake message
 	require.NoError(t, err)
 
+	// Well under the 10s handshake timeout, which would close it as well.
 	select {
 	case <-qconn.Context().Done():
 	case <-time.After(5 * time.Second):

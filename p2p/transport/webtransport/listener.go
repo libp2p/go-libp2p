@@ -156,7 +156,10 @@ func (c *negotiatingConn) StopHandshakeTimeout() error {
 	return nil
 }
 
-var errTimeout = errors.New("timeout")
+var (
+	errTimeout = errors.New("timeout")
+	errGated   = errors.New("gater blocked connection")
+)
 
 func (l *listener) httpHandler(w http.ResponseWriter, r *http.Request) {
 	typ, ok := r.URL.Query()["type"]
@@ -217,7 +220,11 @@ func (l *listener) httpHandler(w http.ResponseWriter, r *http.Request) {
 		// open would let the peer start another session that nothing accounts for.
 		_ = nconn.StopHandshakeTimeout()
 		connScope.Done()
-		qconn.CloseWithError(1, "")
+		code := quic.ApplicationErrorCode(1)
+		if errors.Is(err, errGated) {
+			code = errorCodeConnectionGating
+		}
+		qconn.CloseWithError(code, "")
 	}
 }
 
@@ -242,7 +249,7 @@ func (l *listener) httpHandlerWithConnScope(w http.ResponseWriter, r *http.Reque
 	if l.transport.gater != nil && !l.transport.gater.InterceptSecured(network.DirInbound, sconn.RemotePeer(), sconn) {
 		// TODO: can we close with a specific error here?
 		sess.CloseWithError(errorCodeConnectionGating, "")
-		return errors.New("gater blocked connection")
+		return errGated
 	}
 
 	if err := connScope.SetPeer(sconn.RemotePeer()); err != nil {
