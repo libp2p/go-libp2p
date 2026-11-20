@@ -2,22 +2,33 @@ package libp2pwebtransport
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"io"
 	"math/big"
 	mrand "math/rand"
+	"net"
 	"testing"
 	"time"
 
 	ic "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
+
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multihash"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -126,6 +137,77 @@ func TestCertificateVerification(t *testing.T) {
 			require.Contains(t, err.Error(), tc.errStr)
 		})
 	}
+}
+
+// The certhash must match the leaf, the certificate whose key signs the TLS
+// handshake, and not a certificate appended after it.
+func TestCertificateVerificationChecksLeaf(t *testing.T) {
+	now := time.Now()
+	pinnedKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	pinned := generateCertWithKey(t, pinnedKey, now, now.Add(14*24*time.Hour))
+	other := generateCertWithKey(t, otherKey, now, now.Add(14*24*time.Hour))
+	hashes := []multihash.DecodedMultihash{sha256Multihash(t, pinned.Raw)}
+
+	require.NoError(t, verifyRawCerts([][]byte{pinned.Raw, other.Raw}, hashes))
+
+	err = verifyRawCerts([][]byte{other.Raw, pinned.Raw}, hashes)
+	require.ErrorAs(t, err, &ErrCertHashMismatch{})
+
+	// The validity checks apply to the leaf too.
+	longLived := generateCertWithKey(t, otherKey, now, now.Add(15*24*time.Hour))
+	err = verifyRawCerts([][]byte{longLived.Raw, pinned.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, longLived.Raw)})
+	require.ErrorContains(t, err, "cert must not be valid for longer than 14 days")
+}
+
+// A dial must fail in the TLS handshake when the server's leaf certificate
+// isn't the pinned one, even if the pinned certificate is sent after it.
+func TestDialRejectsPinnedCertBehindOtherLeaf(t *testing.T) {
+	now := time.Now()
+	pinnedKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	pinned := generateCertWithKey(t, pinnedKey, now, now.Add(14*24*time.Hour))
+	leaf := generateCertWithKey(t, leafKey, now, now.Add(14*24*time.Hour))
+
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.Raw, pinned.Raw}, PrivateKey: leafKey}},
+		NextProtos:   []string{http3.NextProtoH3},
+	}, nil)
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			if _, err := ln.Accept(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+
+	clientKey, _, err := ic.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	cm, err := quicreuse.NewConnManager(quic.StatelessResetKey{}, quic.TokenGeneratorKey{})
+	require.NoError(t, err)
+	defer cm.Close()
+	tr, err := New(clientKey, nil, cm, nil, &network.NullResourceManager{})
+	require.NoError(t, err)
+	defer tr.(io.Closer).Close()
+
+	hash := sha256.Sum256(pinned.Raw)
+	certhash, err := addrComponentForCert(hash[:])
+	require.NoError(t, err)
+	addr := ma.StringCast(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/webtransport", ln.Addr().(*net.UDPAddr).Port)).Encapsulate(certhash)
+	serverID, err := peer.IDFromPrivateKey(clientKey) // any peer ID; the dial must fail before it matters
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = tr.Dial(ctx, addr, serverID)
+	var mismatch ErrCertHashMismatch
+	require.ErrorAs(t, err, &mismatch)
 }
 
 func TestDeterministicCertHashes(t *testing.T) {

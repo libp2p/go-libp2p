@@ -108,7 +108,10 @@ func verifyRawCerts(rawCerts [][]byte, certHashes []multihash.DecodedMultihash) 
 	if len(rawCerts) < 1 {
 		return errors.New("no cert")
 	}
-	leaf := rawCerts[len(rawCerts)-1]
+	// The leaf is the first certificate. Its key is the one the TLS handshake
+	// proves possession of, so it's the one the certhash has to match. Any
+	// certificates after it are not authenticated by the handshake at all.
+	leaf := rawCerts[0]
 	// The W3C WebTransport specification currently only allows SHA-256 certificates for serverCertificateHashes.
 	hash := sha256.Sum256(leaf)
 	var verified bool
