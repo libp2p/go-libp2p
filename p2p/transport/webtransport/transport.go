@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -205,7 +204,13 @@ func (t *transport) dial(ctx context.Context, addr ma.Multiaddr, url, sni string
 		// This is not insecure. We verify the certificate ourselves.
 		// See https://www.w3.org/TR/webtransport/#certificate-hashes.
 		tlsConf.InsecureSkipVerify = true
-		tlsConf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		// VerifyConnection, unlike VerifyPeerCertificate, also runs when a TLS
+		// session is resumed.
+		tlsConf.VerifyConnection = func(cs tls.ConnectionState) error {
+			rawCerts := make([][]byte, 0, len(cs.PeerCertificates))
+			for _, c := range cs.PeerCertificates {
+				rawCerts = append(rawCerts, c.Raw)
+			}
 			return verifyRawCerts(rawCerts, certHashes)
 		}
 	}

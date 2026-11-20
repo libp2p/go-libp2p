@@ -12,11 +12,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	mrand "math/rand"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -208,6 +210,95 @@ func TestDialRejectsPinnedCertBehindOtherLeaf(t *testing.T) {
 	_, err = tr.Dial(ctx, addr, serverID)
 	var mismatch ErrCertHashMismatch
 	require.ErrorAs(t, err, &mismatch)
+}
+
+// An RSA key is rejected however the certificate is signed.
+func TestCertificateVerificationRejectsRSAKey(t *testing.T) {
+	now := time.Now()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	templ := &x509.Certificate{
+		SerialNumber:       big.NewInt(1),
+		NotBefore:          now,
+		NotAfter:           now.Add(14 * 24 * time.Hour),
+		SignatureAlgorithm: x509.SHA256WithRSAPSS,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, templ, templ, rsaKey.Public(), rsaKey)
+	require.NoError(t, err)
+	err = verifyRawCerts([][]byte{der}, []multihash.DecodedMultihash{sha256Multihash(t, der)})
+	require.ErrorContains(t, err, "RSA")
+}
+
+// The certhash is checked on every dial, including one that resumes an
+// earlier TLS session.
+func TestCertHashCheckedOnResumedSession(t *testing.T) {
+	now := time.Now()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert := generateCertWithKey(t, key, now, now.Add(14*24*time.Hour))
+	// A plain QUIC server: it completes the TLS handshake and issues session tickets.
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}},
+		NextProtos:   []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			if _, err := ln.Accept(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+
+	clientKey, _, err := ic.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(clientKey) // any peer ID; these dials never get that far
+	require.NoError(t, err)
+	cm, err := quicreuse.NewConnManager(quic.StatelessResetKey{}, quic.TokenGeneratorKey{})
+	require.NoError(t, err)
+	defer cm.Close()
+	cache := &countingSessionCache{ClientSessionCache: tls.NewLRUClientSessionCache(8)}
+	cl, err := New(clientKey, nil, cm, nil, &network.NullResourceManager{},
+		WithTLSClientConfig(&tls.Config{ClientSessionCache: cache}))
+	require.NoError(t, err)
+	defer cl.(io.Closer).Close()
+
+	base := ma.StringCast(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/webtransport", ln.Addr().(*net.UDPAddr).Port))
+	dial := func(pinned []byte) error {
+		hash := sha256.Sum256(pinned)
+		certhash, err := addrComponentForCert(hash[:])
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err = cl.Dial(ctx, base.Encapsulate(certhash), serverID)
+		return err
+	}
+
+	// The first dial pins the right certificate, so TLS succeeds and a ticket is
+	// stored. It fails later, as the server doesn't speak WebTransport.
+	var mismatch ErrCertHashMismatch
+	err = dial(cert.Raw)
+	require.Error(t, err)
+	require.False(t, errors.As(err, &mismatch), "first dial failed the certhash check: %v", err)
+	require.Eventually(t, func() bool { return cache.puts.Load() > 0 }, 5*time.Second, 10*time.Millisecond, "no session ticket stored")
+
+	// The second dial pins a different certificate and must fail the check,
+	// whether or not the session is resumed.
+	err = dial([]byte("foobar"))
+	require.ErrorAs(t, err, &mismatch)
+}
+
+type countingSessionCache struct {
+	tls.ClientSessionCache
+	puts atomic.Int32
+}
+
+func (c *countingSessionCache) Put(key string, cs *tls.ClientSessionState) {
+	if cs != nil {
+		c.puts.Add(1)
+	}
+	c.ClientSessionCache.Put(key, cs)
 }
 
 func TestDeterministicCertHashes(t *testing.T) {
