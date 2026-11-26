@@ -279,6 +279,17 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 	return p, resp, nil
 }
 
+// redirectedAway reports whether resp came from another endpoint than sent
+// after a redirect this client followed. A copy of sent (http.Client makes one
+// for a Timeout) and a request an outer client redirected share sent's Response.
+func redirectedAway(sent *http.Request, resp *http.Response) bool {
+	last := resp.Request
+	if last == nil || last.Response == sent.Response {
+		return false
+	}
+	return !sameAuthEndpoint(sent.URL, last.URL)
+}
+
 var errTokenRejected = errors.New("token rejected")
 
 func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, key tokenKey, ti tokenInfo) (peer.ID, *http.Response, error) {
@@ -290,8 +301,9 @@ func (a *ClientPeerIDAuth) doWithToken(rt http.RoundTripper, req *http.Request, 
 	if err != nil {
 		return "", nil, err
 	}
-	if resp.StatusCode != http.StatusUnauthorized {
-		// our token is still valid
+	if resp.StatusCode != http.StatusUnauthorized || redirectedAway(req, resp) {
+		// Our token is still valid, or the 401 came from another endpoint after
+		// a redirect, which is not a rejection of our token.
 		return ti.peerID, resp, nil
 	}
 	// The server rejected the cached token (expired, or no longer accepted). Drop

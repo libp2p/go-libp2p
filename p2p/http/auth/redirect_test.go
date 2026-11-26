@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,4 +434,96 @@ func mustKey(t *testing.T) crypto.PrivKey {
 	k, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
 	return k
+}
+
+// A 401 that comes from another endpoint after a redirect is not a rejection of
+// the cached token. It is returned as it is: the token is kept, and the client
+// doesn't answer the other server's challenge back to the origin.
+func TestAuthenticatedDo401FromOtherEndpointKeepsToken(t *testing.T) {
+	otherAuth := &ServerPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true }}
+	var otherAuthz atomic.Value
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuthz.Store(r.Header.Get("Authorization"))
+		otherAuth.ServeHTTP(w, r)
+	}))
+	defer other.Close()
+	originAuth := &ServerPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/away" {
+				http.Redirect(w, r, other.URL+"/", http.StatusFound)
+				return
+			}
+			io.WriteString(w, "ok")
+		}}
+	var originHits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		originAuth.ServeHTTP(w, r)
+	}))
+	defer origin.Close()
+
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	get := func(path string) (peer.ID, int, error) {
+		req, err := http.NewRequest("GET", origin.URL+path, nil)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		id, resp, err := client.AuthenticatedDo(origin.Client(), req)
+		if resp == nil {
+			return id, 0, err
+		}
+		resp.Body.Close()
+		return id, resp.StatusCode, err
+	}
+	_, st, err := get("/")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, st)
+
+	originHits.Store(0)
+	id, st, err := get("/away")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, st, "the other server's 401 is returned as it is")
+	require.Empty(t, id)
+	require.EqualValues(t, 1, originHits.Load(), "no handshake is run back through the origin")
+	require.Empty(t, otherAuthz.Load(), "the other server never gets the origin's credentials")
+
+	originHits.Store(0)
+	id, st, err = get("/")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, st)
+	require.NotEmpty(t, id)
+	require.EqualValues(t, 1, originHits.Load(), "the origin's token was kept and reused")
+}
+
+// A 401 that comes after a redirect on the same endpoint is the endpoint
+// rejecting the token, so the client re-runs the handshake and succeeds.
+func TestAuthenticatedDoSameEndpointRedirect401Rehandshakes(t *testing.T) {
+	auth := &ServerPeerIDAuth{PrivKey: mustKey(t), TokenTTL: 50 * time.Millisecond, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next:            func(_ peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "authed") }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/r", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/auth", http.StatusFound) })
+	mux.Handle("/", auth)
+	s := httptest.NewServer(mux)
+	defer s.Close()
+
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	get := func() (string, int) {
+		req, err := http.NewRequest("GET", s.URL+"/r", nil)
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		_, resp, err := client.AuthenticatedDo(s.Client(), req)
+		require.NoError(t, err)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return string(b), resp.StatusCode
+	}
+	b, st := get()
+	require.Equal(t, http.StatusOK, st)
+	require.Equal(t, "authed", b)
+	time.Sleep(120 * time.Millisecond) // the server expires the token
+	b, st = get()
+	require.Equal(t, http.StatusOK, st)
+	require.Equal(t, "authed", b)
 }

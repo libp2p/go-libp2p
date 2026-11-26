@@ -614,3 +614,59 @@ func TestPeerIDAuthTokenNotLeftOnReusedRequest(t *testing.T) {
 	require.Len(t, atB, 1)
 	require.NotContains(t, atB[0], "bearer=", "token left on the request was sent to another server")
 }
+
+type nestedRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f nestedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An outer client follows a redirect to an http multiaddr, and each hop runs
+// AuthenticatedDo through an inner client with a Timeout over libp2phttp.Host.
+// The hop request was made by the outer client's redirect, and the inner
+// client copies it; neither makes the hop look like a redirect the inner
+// client followed.
+func TestAuthenticatedDoNestedClientMultiaddrHop(t *testing.T) {
+	newServer := func(next func(peer.ID, http.ResponseWriter, *http.Request)) *httptest.Server {
+		k, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		require.NoError(t, err)
+		s := httptest.NewServer(&httpauth.ServerPeerIDAuth{PrivKey: k, TokenTTL: time.Hour, NoTLS: true,
+			ValidHostnameFn: func(string) bool { return true }, Next: next})
+		t.Cleanup(s.Close)
+		return s
+	}
+	b := newServer(func(_ peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "b") })
+	_, bPort, err := net.SplitHostPort(b.Listener.Addr().String())
+	require.NoError(t, err)
+	a := newServer(func(_ peer.ID, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "multiaddr:/ip4/127.0.0.1/tcp/"+bPort+"/http")
+		w.WriteHeader(http.StatusFound)
+	})
+
+	ck, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := &httpauth.ClientPeerIDAuth{PrivKey: ck}
+	inner := &http.Client{Transport: &libp2phttp.Host{}, Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var hops int
+	outer := &http.Client{Transport: nestedRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.Host == "" {
+			r.Host = r.URL.Host
+			if r.URL.Scheme == "multiaddr" {
+				r.Host = b.Listener.Addr().String()
+			}
+		}
+		id, resp, err := client.AuthenticatedDo(inner, r)
+		if err == nil {
+			require.NotEmpty(t, id, "hop %s", r.URL)
+		}
+		hops++
+		return resp, err
+	})}
+	resp, err := outer.Get(a.URL)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "b", string(body))
+	require.Equal(t, 2, hops)
+}
