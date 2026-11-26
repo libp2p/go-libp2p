@@ -460,29 +460,31 @@ func TestHostRoundTripReusesTokenForSameEndpoint(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 
+	// A public page on the same server is served right after the bootstrap. The
+	// multiaddr token is reused for it (the same server, so not a cross-endpoint
+	// leak), rather than a handshake that the public page can't answer.
+	resp, err = hc.Get("https://example.com/public")
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "public", string(body))
+
 	// The authenticated handler is reached by https URL, with the client's peer ID.
 	resp, err = hc.Get("https://example.com/")
 	require.NoError(t, err)
-	body, err := io.ReadAll(resp.Body)
+	body, err = io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, "authed:"+clientID.String(), string(body))
 	require.Equal(t, serverID, libp2phttp.ServerPeerID(resp))
 
-	// A public page on the same server is served (the token reaches the same
-	// server, which is not a cross-endpoint leak).
-	resp, err = hc.Get("https://example.com/public")
-	require.NoError(t, err)
-	body, err = io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, "public", string(body))
-
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, publicAuthz, 1)
+	require.Contains(t, publicAuthz[0], "bearer=", "the multiaddr token is reused for the public page")
 }
 
 // A request to a different endpoint on the same host, for which no token was
