@@ -293,3 +293,13 @@ func TestHasTokenForRequestHonorsEndpointAndTTL(t *testing.T) {
 	httpReq.Host = "h.example"
 	require.False(t, client.HasTokenForRequest(http.DefaultTransport, httpReq), "different scheme")
 }
+
+// A hand-built request without a URL fails with net/http's error instead of
+// panicking.
+func TestAuthenticatedDoRequestWithoutURL(t *testing.T) {
+	key, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := ClientPeerIDAuth{PrivKey: key}
+	_, _, err = client.AuthenticatedDo(http.DefaultClient, &http.Request{Method: "GET", Host: "h.example", Header: http.Header{}})
+	require.ErrorContains(t, err, "nil Request.URL")
+}
