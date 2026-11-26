@@ -57,6 +57,7 @@ func TestRejectedTokenEvictedWhenRequestCannotBeRetried(t *testing.T) {
 	require.Equal(t, http.StatusOK, st)
 	_, ok := client.tm.get(key(), 0)
 	require.True(t, ok, "a token should be cached after the handshake")
+	require.True(t, client.HasToken("h.example"))
 
 	// 2) Let the server expire the bearer. The client TTL is 0, so the client still
 	// believes the token is valid and sends it.
@@ -69,10 +70,58 @@ func TestRejectedTokenEvictedWhenRequestCannotBeRetried(t *testing.T) {
 	require.Error(t, err, "a 401 on a request without GetBody cannot be retried in place")
 	_, ok = client.tm.get(key(), 0)
 	require.False(t, ok, "the rejected token must be evicted, not kept to be replayed")
+	require.False(t, client.HasToken("h.example"), "HasToken must not report the evicted token")
 
 	// 4) The next request is a cache miss, so it runs a fresh handshake and succeeds,
 	// instead of replaying the rejected token and failing forever.
 	st, err = do()
 	require.NoError(t, err, "the next request should recover with a fresh handshake")
+	require.Equal(t, http.StatusOK, st)
+	require.True(t, client.HasToken("h.example"))
+}
+
+// Evicting a rejected token leaves a token from another endpoint for the same
+// hostname in place, and HasToken still reports it.
+func TestRejectedTokenEvictionKeepsOtherEndpoint(t *testing.T) {
+	newServer := func(ttl time.Duration) *httptest.Server {
+		key, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		require.NoError(t, err)
+		s := httptest.NewServer(&ServerPeerIDAuth{PrivKey: key, TokenTTL: ttl, NoTLS: true,
+			ValidHostnameFn: func(s string) bool { return s == "h.example" },
+			Next:            func(peer.ID, http.ResponseWriter, *http.Request) {}})
+		t.Cleanup(s.Close)
+		return s
+	}
+	expiring, lasting := newServer(50*time.Millisecond), newServer(time.Hour)
+	clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := ClientPeerIDAuth{PrivKey: clientKey}
+
+	do := func(s *httptest.Server) (int, error) {
+		req, err := http.NewRequest("GET", s.URL, nil)
+		require.NoError(t, err)
+		req.Host = "h.example"
+		_, resp, err := client.AuthenticatedDo(s.Client(), req)
+		if resp == nil {
+			return 0, err
+		}
+		resp.Body.Close()
+		return resp.StatusCode, err
+	}
+	for _, s := range []*httptest.Server{expiring, lasting} {
+		st, err := do(s)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, st)
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	_, err = do(expiring)
+	require.Error(t, err, "the expired token is rejected and the request can't be retried")
+	require.True(t, client.HasToken("h.example"), "the other endpoint's token is still held")
+	_, ok := client.tm.get(tokenKey{hostname: "h.example", scheme: "http", target: lasting.Listener.Addr().String()}, 0)
+	require.True(t, ok, "only the rejected token is evicted")
+
+	st, err := do(lasting)
+	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, st)
 }

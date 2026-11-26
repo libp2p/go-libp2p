@@ -349,8 +349,9 @@ type tokenKey struct {
 type tokenMap struct {
 	tokenMapMu sync.Mutex
 	tokenMap   map[tokenKey]tokenInfo
-	// newest is the latest insertedAt among each hostname's tokens. Tokens are
-	// only removed once expired, so a hostname has an unexpired token exactly
+	// newest is the latest insertedAt among each hostname's tokens. A token is
+	// removed once expired (get), which leaves newest correct, or once rejected
+	// (delete), which recomputes it. So a hostname has an unexpired token exactly
 	// when its newest one is unexpired, and hasHostname needs no scan.
 	newest map[string]time.Time
 }
@@ -370,16 +371,23 @@ func (tm *tokenMap) get(key tokenKey, ttl time.Duration) (tokenInfo, bool) {
 	return ti, ok
 }
 
-// delete removes the token for key, e.g. after the server rejected it. The
-// hostname's newest timestamp is deliberately left in place: like get, which only
-// clears newest when it has itself expired, delete avoids the scan of every key for
-// the hostname that recomputing newest would need. newest is only an upper bound
-// read by hasHostname (HasToken); it self-heals when the hostname's next token is
-// set and otherwise falls away by TTL.
+// delete removes the token for key after the server rejected it, and recomputes
+// newest so HasToken doesn't report it. The scan only runs on a rejection.
 func (tm *tokenMap) delete(key tokenKey) {
 	tm.tokenMapMu.Lock()
 	defer tm.tokenMapMu.Unlock()
 	delete(tm.tokenMap, key)
+	var newest time.Time
+	for k, ti := range tm.tokenMap {
+		if k.hostname == key.hostname && ti.insertedAt.After(newest) {
+			newest = ti.insertedAt
+		}
+	}
+	if newest.IsZero() {
+		delete(tm.newest, key.hostname)
+	} else {
+		tm.newest[key.hostname] = newest
+	}
 }
 
 func (tm *tokenMap) hasHostname(hostname string, ttl time.Duration) bool {
