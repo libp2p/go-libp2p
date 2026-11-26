@@ -527,3 +527,24 @@ func TestAuthenticatedDoSameEndpointRedirect401Rehandshakes(t *testing.T) {
 	require.Equal(t, http.StatusOK, st)
 	require.Equal(t, "authed", b)
 }
+
+// A redirect to another endpoint before the server is authenticated stops the
+// handshake, and the other endpoint's response body is closed.
+func TestAuthenticatedDoRedirectBeforeServerAuthenticatedStops(t *testing.T) {
+	other := httptest.NewServer(&ServerPeerIDAuth{PrivKey: mustKey(t), TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true }})
+	defer other.Close()
+	origin := httptest.NewServer(http.RedirectHandler(other.URL+"/", http.StatusFound))
+	defer origin.Close()
+
+	var closed atomic.Int32
+	hc := &http.Client{Transport: closeCountingRoundTripper{RoundTripper: http.DefaultTransport, closed: &closed}}
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	req, err := http.NewRequest("GET", origin.URL+"/", nil)
+	require.NoError(t, err)
+	_, resp, err := client.AuthenticatedDo(hc, req)
+	require.ErrorContains(t, err, "redirected to another endpoint before the server was authenticated")
+	require.Nil(t, resp)
+	// http.Client closes the redirect's body, the client the other endpoint's 401.
+	require.EqualValues(t, 2, closed.Load())
+}

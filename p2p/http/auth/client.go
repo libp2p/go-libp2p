@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -154,6 +156,7 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 		}
 
 		handshake.ParseHeader(resp.Header)
+		bindHostnameToTLS(&handshake, resp)
 	} else {
 		// We didn't have a handshake token, so we initiate the handshake.
 		// If our token was rejected, the server initiates the handshake.
@@ -262,8 +265,15 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 		if err != nil {
 			return "", nil, err
 		}
+		if !hs.ServerAuthenticated() && redirectedAway(req, resp) {
+			// The challenge is from another endpoint, but the answer would go to
+			// req's endpoint, which could relay it there.
+			resp.Body.Close()
+			return "", nil, errors.New("redirected to another endpoint before the server was authenticated")
+		}
 
 		hs.ParseHeader(resp.Header)
+		bindHostnameToTLS(hs, resp)
 		err = hs.Run()
 		if err != nil {
 			resp.Body.Close()
@@ -277,6 +287,40 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 		return "", nil, err
 	}
 	return p, resp, nil
+}
+
+// bindHostnameToTLS makes the handshake sign the name of the server TLS
+// verified for an https request, so a server that terminated TLS under its own
+// name can't relay the handshake to the server named in req.Host. req.Host is
+// kept when its host part names that server. For an IP address, which has no
+// server name, the dialed IP counts only if the certificate covers it. Without
+// TLS to the server (plain http, also through an https proxy, or a libp2p
+// stream) req.Host is signed.
+func bindHostnameToTLS(hs *handshake.PeerIDAuthHandshakeClient, resp *http.Response) {
+	if resp.TLS == nil || resp.Request.URL.Scheme != "https" {
+		return
+	}
+	verified := resp.TLS.ServerName
+	if verified == "" {
+		// The certificate was verified against the transport's ServerName,
+		// which may be another IP (a multiaddr's /sni/).
+		if ip := resp.Request.URL.Hostname(); net.ParseIP(ip) != nil && resp.TLS.PeerCertificates[0].VerifyHostname(ip) == nil {
+			verified = ip
+		}
+	}
+	if !strings.EqualFold(hostPart(hs.Hostname), verified) {
+		hs.Hostname = verified
+	}
+}
+
+// hostPart returns the host of a Host header value, without the port, IPv6
+// brackets or a trailing dot, to compare with a TLS server name.
+func hostPart(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return strings.TrimSuffix(host, ".")
 }
 
 // redirectedAway reports whether resp came from another endpoint than sent
