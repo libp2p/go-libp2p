@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,4 +125,40 @@ func TestRejectedTokenEvictionKeepsOtherEndpoint(t *testing.T) {
 	st, err := do(lasting)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, st)
+}
+
+// When a rejected token can't be followed by a handshake because GetBody is
+// nil, the rejection's response body is closed before the error is returned.
+func TestRejectedTokenResponseClosedWhenRequestCannotBeRetried(t *testing.T) {
+	serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	auth := ServerPeerIDAuth{PrivKey: serverKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(s string) bool { return s == "example.com" }}
+	ts := httptest.NewServer(&auth)
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+	var closed atomic.Int32
+	client.Transport = closeCountingRoundTripper{RoundTripper: client.Transport, closed: &closed}
+	clientAuth := ClientPeerIDAuth{PrivKey: clientKey}
+
+	req, err := http.NewRequest("GET", ts.URL, nil)
+	require.NoError(t, err)
+	req.Host = "example.com"
+	req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	_, resp, err := clientAuth.AuthenticatedDo(client, req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	// The server stops accepting the token.
+	auth.hmacPool = newHmacPool([]byte("server-side-token-key-rotated-32"))
+	closed.Store(0)
+	req, err = http.NewRequest("GET", ts.URL, nil) // GetBody is nil
+	require.NoError(t, err)
+	req.Host = "example.com"
+	_, resp, err = clientAuth.AuthenticatedDo(client, req)
+	require.Error(t, err)
+	require.Nil(t, resp)
+	require.EqualValues(t, 1, closed.Load(), "the 401 response body must be closed")
 }
