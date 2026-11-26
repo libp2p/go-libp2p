@@ -905,8 +905,13 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 
 			if r.Host == "" {
-				// Missing a host header. Default to what we parsed earlier
+				// Missing a host header. Over TLS, default to the server name, as
+				// NewConstrainedRoundTripper does: a peer ID auth server only
+				// accepts a Host equal to it.
 				r.Host = u.Host
+				if parsed.useHTTPS {
+					r.Host = parsed.sni
+				}
 			}
 
 			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}

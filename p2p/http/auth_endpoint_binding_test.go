@@ -670,3 +670,55 @@ func TestAuthenticatedDoNestedClientMultiaddrHop(t *testing.T) {
 	require.Equal(t, "b", string(body))
 	require.Equal(t, 2, hops)
 }
+
+// An https multiaddr with a peer ID authenticates without the app setting
+// req.Host. The server only accepts a Host equal to the TLS server name, so the
+// default Host must be that name and not host:port.
+func TestPeerIDAuthHTTPSMultiaddrDefaultHost(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	clientID, err := peer.IDFromPrivateKey(clientSK)
+	require.NoError(t, err)
+
+	// httptest's certificate is valid for example.com.
+	srv := httptest.NewTLSServer(&httpauth.ServerPeerIDAuth{PrivKey: serverSK, TokenTTL: time.Hour,
+		ValidHostnameFn: func(h string) bool { return h == "example.com" },
+		Next:            func(p peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "authed:"+p.String()) }})
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "example.com:443" {
+				addr = srv.Listener.Addr().String()
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}}
+
+	for _, tc := range []struct{ name, addr string }{
+		{"dns name", "/dns/example.com/tcp/443/tls/http"},
+		{"ip with sni", "/ip4/127.0.0.1/tcp/" + port + "/tls/sni/example.com/http"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &http.Client{Transport: &libp2phttp.Host{DefaultClientRoundTripper: tr,
+				ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}}}
+			req, err := http.NewRequest("GET", fmt.Sprintf("multiaddr:%s/p2p/%s", tc.addr, serverID), nil)
+			require.NoError(t, err)
+			resp, err := hc.Do(req)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, "authed:"+clientID.String(), string(body))
+			require.Equal(t, serverID, libp2phttp.ServerPeerID(resp))
+		})
+	}
+}
