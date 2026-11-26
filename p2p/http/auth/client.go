@@ -112,13 +112,13 @@ func canonicalHostPort(u *url.URL) string {
 // different endpoint that merely claims the same Host. When rt chooses the endpoint
 // itself instead of taking it from req.URL (for example a round tripper for a
 // specific server, or one dialing a multiaddr with its own TLS server name), it
-// reports that endpoint through an unexported method,
-// PeerIDAuthEndpoint() (scheme, target, tlsServerName string), and the token is keyed
-// on it. A wrapper that embeds http.RoundTripper (such as struct{ http.RoundTripper })
-// does not forward that method, so the key falls back to req.URL: two endpoints that
-// share an ip:port and Host but differ only in TLS server name then look the same, and
-// a token from one can be reused with the other. A wrapper that must keep tokens
-// endpoint-scoped should forward PeerIDAuthEndpoint from the round tripper it wraps.
+// reports that endpoint through a PeerIDAuthEndpoint() (scheme, target,
+// tlsServerName string) method, and the token is keyed on it. A wrapper that
+// embeds http.RoundTripper (such as struct{ http.RoundTripper }) does not forward
+// that method, so the key falls back to req.URL. Endpoints with the same URL then
+// share a token: two that differ only in TLS server name, or two peers reached
+// over libp2p streams, whose round tripper ignores the URL host. A wrapper that
+// must keep tokens endpoint-scoped should forward PeerIDAuthEndpoint.
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
 	hostname := req.Host
 	// Tokens are only reused with the endpoint they were obtained from. A bearer
@@ -204,8 +204,9 @@ func tokenKeyFor(rt http.RoundTripper, req *http.Request) (tokenKey, bool) {
 		// https, uses its hostname as the TLS server name. Canonicalize so a
 		// request by URL and one through a round tripper that dials the same
 		// endpoint (a multiaddr with the same host and port) share a token. A
-		// ServerName set on the transport is not read (see above), so it is not
-		// part of the key.
+		// ServerName set on the transport is not read (see above): the key
+		// records the URL hostname, which is the TLS server name net/http uses
+		// unless the transport overrides it.
 		key.target = canonicalHostPort(req.URL)
 		if key.scheme == "https" {
 			key.tlsServerName = req.URL.Hostname()
