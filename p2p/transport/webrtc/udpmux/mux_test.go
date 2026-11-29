@@ -400,3 +400,63 @@ func TestRemovingUfragClosesConn(t *testing.T) {
 		t.Fatalf("expected the connection to be closed")
 	}
 }
+
+// pion/ice (since v4.0.11) asks the mux to remove the connection of an agent's
+// ufrag when it creates the agent. That is before the agent takes the
+// connection with GetConn, and the connection then holds the STUN request that
+// announced the candidate. It must survive, with the request.
+func TestRemoveConnByUfragKeepsUnclaimedConn(t *testing.T) {
+	m := NewUDPMux(newPacketConn(t))
+	m.Start()
+	defer m.Close()
+	hasConn := func(ufrag string) bool {
+		m.mx.Lock()
+		defer m.mx.Unlock()
+		_, ok := m.ufragMap[ufragConnKey{localUfrag: ufrag}]
+		return ok
+	}
+
+	ufrag := v1Ufrag("a")
+	remote := newPacketConn(t)
+	setupMapping(t, ufrag, remote, m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := m.Accept(ctx)
+	require.NoError(t, err)
+
+	// The agent is created: it hasn't taken the connection, nothing is removed.
+	m.RemoveConnByUfrag(ufrag)
+	require.True(t, hasConn(ufrag), "connection removed before an agent took it")
+
+	mc, err := m.GetConn(ufrag, remote.LocalAddr())
+	require.NoError(t, err)
+	type read struct {
+		b   []byte
+		err error
+	}
+	got := make(chan read, 1)
+	go func() {
+		buf := make([]byte, ReceiveBufSize)
+		n, _, err := mc.ReadFrom(buf)
+		got <- read{buf[:n], err}
+	}()
+	select {
+	case r := <-got:
+		require.NoError(t, r.err)
+		require.Equal(t, getSTUNBindingRequest(ufrag).Raw, r.b)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the STUN request that created the connection was dropped")
+	}
+
+	// Once an agent has the connection, the removal applies.
+	m.RemoveConnByUfrag(ufrag)
+	require.False(t, hasConn(ufrag))
+
+	// Remove drops a candidate that no agent has taken.
+	ufrag = v1Ufrag("b")
+	setupMapping(t, ufrag, remote, m)
+	_, err = m.Accept(ctx)
+	require.NoError(t, err)
+	m.Remove(ufrag)
+	require.False(t, hasConn(ufrag), "the candidate's connection wasn't removed")
+}
