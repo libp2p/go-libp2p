@@ -428,3 +428,31 @@ func TestSkipDialingManyDNS(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, len(resolved), 3, "got: %v", resolved)
 }
+
+func TestNonProxyAddrNilTransport(t *testing.T) {
+	resolver, err := madns.NewResolver()
+	require.NoError(t, err)
+	s := newTestSwarmWithResolver(t, resolver)
+
+	tcpAddr := ma.StringCast("/ip4/1.2.3.4/tcp/1234")
+	require.True(t, s.nonProxyAddr(tcpAddr))
+
+	// An address without a registered transport returns false
+	unsupportedAddr := ma.StringCast("/ip4/1.2.3.4/udp/1234")
+	require.False(t, s.nonProxyAddr(unsupportedAddr))
+
+	// Close the swarm; transports are cleared (s.transports.m = nil)
+	require.NoError(t, s.Close())
+
+	// Calling nonProxyAddr on a closed swarm should safely return false without panicking
+	require.False(t, s.nonProxyAddr(tcpAddr))
+
+	// addrsForDial with ForceDirectDial should also handle this without crashing
+	p := test.RandPeerIDFatal(t)
+	s.Peerstore().AddAddr(p, tcpAddr, peerstore.PermanentAddrTTL)
+	ctx := network.WithForceDirectDial(context.Background(), "test")
+	addrs, _, err := s.addrsForDial(ctx, p)
+	require.ErrorIs(t, err, ErrNoGoodAddresses)
+	require.Empty(t, addrs)
+}
+

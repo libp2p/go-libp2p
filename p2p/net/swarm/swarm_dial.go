@@ -473,6 +473,9 @@ func (s *Swarm) CanDial(p peer.ID, addr ma.Multiaddr) bool {
 
 func (s *Swarm) nonProxyAddr(addr ma.Multiaddr) bool {
 	t := s.TransportForDialing(addr)
+	if t == nil {
+		return false
+	}
 	return !t.Proxy()
 }
 
