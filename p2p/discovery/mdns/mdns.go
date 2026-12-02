@@ -248,7 +248,10 @@ func (s *mdnsService) startResolver(ctx context.Context) {
 	}()
 	go func() {
 		defer s.resolverWG.Done()
-		if err := zeroconf.Browse(ctx, s.serviceName, mdnsDomain, entryChan); err != nil {
+		if err := zeroconf.Browse(ctx, s.serviceName, mdnsDomain, entryChan,
+			// Peers such as js-libp2p send only PTR and TXT records, without SRV/A/AAAA.
+			zeroconf.AcceptTXTOnly(),
+		); err != nil {
 			log.Debug("zeroconf browsing failed", "err", err)
 		}
 	}()
