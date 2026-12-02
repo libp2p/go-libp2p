@@ -470,10 +470,14 @@ func (r *Relay) handleConnect(s network.Stream, msg *pbv2.HopMessage) pbv2.Statu
 		}
 	}
 
-	if r.rc.Limit != nil {
+	// A zero duration or data limit means that limit is not applied, as in the
+	// Limit message we send to the peers.
+	if r.rc.Limit != nil && r.rc.Limit.Duration > 0 {
 		deadline := time.Now().Add(r.rc.Limit.Duration)
 		s.SetDeadline(deadline)
 		bs.SetDeadline(deadline)
+	}
+	if r.rc.Limit != nil && r.rc.Limit.Data > 0 {
 		go r.relayLimited(s, bs, src, dest.ID, r.rc.Limit.Data, done)
 		go r.relayLimited(bs, s, dest.ID, src, r.rc.Limit.Data, done)
 	} else {
