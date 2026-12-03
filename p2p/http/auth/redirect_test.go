@@ -548,3 +548,44 @@ func TestAuthenticatedDoRedirectBeforeServerAuthenticatedStops(t *testing.T) {
 	// http.Client closes the redirect's body, the client the other endpoint's 401.
 	require.EqualValues(t, 2, closed.Load())
 }
+
+// A bearer in the response of another endpoint, reached by a redirect after the
+// handshake, is not cached as the origin's token.
+func TestAuthenticatedDoIgnoresTokenFromRedirectTarget(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Authentication-Info", `libp2p-PeerID bearer="planted"`)
+	}))
+	defer other.Close()
+	var redirect atomic.Bool
+	originKey := mustKey(t)
+	originID, err := peer.IDFromPrivateKey(originKey)
+	require.NoError(t, err)
+	origin := httptest.NewServer(&ServerPeerIDAuth{PrivKey: originKey, TokenTTL: time.Hour, NoTLS: true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if redirect.Load() {
+				http.Redirect(w, r, other.URL, http.StatusFound)
+			}
+		}})
+	defer origin.Close()
+
+	client := &ClientPeerIDAuth{PrivKey: mustKey(t)}
+	get := func() (peer.ID, int) {
+		req, err := http.NewRequest("GET", origin.URL, nil)
+		require.NoError(t, err)
+		id, resp, err := client.AuthenticatedDo(origin.Client(), req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return id, resp.StatusCode
+	}
+	redirect.Store(true)
+	id, st := get()
+	require.Equal(t, http.StatusOK, st)
+	require.Empty(t, id)
+	require.False(t, client.HasToken(origin.Listener.Addr().String()))
+
+	redirect.Store(false)
+	id, st = get()
+	require.Equal(t, http.StatusOK, st)
+	require.Equal(t, originID, id)
+}
