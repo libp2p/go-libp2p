@@ -30,6 +30,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// hostKeepingProxy returns a reverse proxy to backend that forwards the Host
+// header it received.
+func hostKeepingProxy(backend *url.URL) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(backend)
+		pr.Out.Host = pr.In.Host
+	}}
+}
+
 func compatBackend(t *testing.T, valid func(string) bool) *httptest.Server {
 	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
@@ -61,9 +70,7 @@ func TestPeerIDAuthHostWithPortBehindTLSProxy(t *testing.T) {
 	})
 	defer backend.Close()
 	bu, _ := url.Parse(backend.URL)
-	rp := httputil.NewSingleHostReverseProxy(bu)
-	inner := rp.Director
-	rp.Director = func(r *http.Request) { host := r.Host; inner(r); r.Host = host }
+	rp := hostKeepingProxy(bu)
 	proxy := httptest.NewUnstartedServer(rp)
 	proxy.TLS = &tls.Config{Certificates: []tls.Certificate{certFor("example.com")}}
 	proxy.StartTLS()
@@ -147,9 +154,7 @@ func TestPeerIDAuthTLSProxyByIPAddress(t *testing.T) {
 	backend := compatBackend(t, func(string) bool { return true })
 	defer backend.Close()
 	bu, _ := url.Parse(backend.URL)
-	rp := httputil.NewSingleHostReverseProxy(bu)
-	inner := rp.Director
-	rp.Director = func(r *http.Request) { host := r.Host; inner(r); r.Host = host }
+	rp := hostKeepingProxy(bu)
 	for _, tc := range []struct{ listen, host string }{
 		{"127.0.0.1:0", ""},
 		{"[::1]:0", ""},
@@ -607,9 +612,7 @@ func runSNIIP(t *testing.T, appHost string) {
 		Next:            func(p peer.ID, w http.ResponseWriter, _ *http.Request) { io.WriteString(w, p.String()) }})
 	defer backend.Close()
 	bu, _ := url.Parse(backend.URL)
-	rp := httputil.NewSingleHostReverseProxy(bu)
-	inner := rp.Director
-	rp.Director = func(r *http.Request) { h := r.Host; inner(r); r.Host = h }
+	rp := hostKeepingProxy(bu)
 	victim := httptest.NewUnstartedServer(rp)
 	victim.TLS = &tls.Config{Certificates: []tls.Certificate{certFor(victimIP)}}
 	victim.StartTLS()
