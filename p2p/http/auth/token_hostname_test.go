@@ -139,6 +139,11 @@ func TestTokenMapPerHostEndpoints(t *testing.T) {
 	tm.set(b1, tokenInfo{token: "b1", insertedAt: now.Add(-2 * time.Hour)})
 	tm.set(b1, tokenInfo{token: "b1-new", insertedAt: now})
 	require.True(t, tm.hasHostname("b.example", time.Hour))
+
+	// A rejected token is dropped without affecting the other hosts.
+	tm.delete(a1)
+	require.False(t, tm.hasHostname("a.example", time.Hour))
+	require.True(t, tm.hasHostname("b.example", time.Hour))
 }
 
 func TestTokenKeyFor(t *testing.T) {
