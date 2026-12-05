@@ -558,6 +558,66 @@ func TestNoBusyLoop0MinInterval(t *testing.T) {
 	val := calledTimes.Load()
 	require.Less(t, val, uint64(2))
 }
+
+// TestPeerSourceNilReturnRetry ensures that a peerSource returning a nil
+// channel doesn't stall the relay finder: the finder must call the peerSource
+// again after the rate limit interval. See https://github.com/libp2p/go-libp2p/issues/3563.
+func TestPeerSourceNilReturnRetry(t *testing.T) {
+	var calledTimes atomic.Uint64
+	cl := newMockClock()
+	h := newPrivateNode(t,
+		func(context.Context, int) <-chan peer.AddrInfo {
+			calledTimes.Add(1)
+			return nil // no relays available right now
+		},
+		autorelay.WithClock(cl),
+		autorelay.WithMinCandidates(1),
+		autorelay.WithNumRelays(1),
+		autorelay.WithBootDelay(time.Hour),
+		autorelay.WithMinInterval(500*time.Millisecond),
+	)
+	defer h.Close()
+
+	// The first call happens immediately. Advancing the clock by less than
+	// minInterval must not trigger another call.
+	require.Never(t, func() bool {
+		cl.AdvanceBy(100 * time.Millisecond)
+		return calledTimes.Load() >= 2
+	}, 500*time.Millisecond, 100*time.Millisecond)
+
+	// Advancing past minInterval must trigger a retry.
+	cl.AdvanceBy(time.Second)
+	require.Eventually(t, func() bool { return calledTimes.Load() >= 2 }, 5*time.Second, 100*time.Millisecond)
+}
+
+// TestPeerSourceNilThenPeers ensures that a peerSource returning nil doesn't
+// permanently stall the relay finder: once the peerSource provides real peers
+// on a later call, the node obtains a relay reservation.
+// See https://github.com/libp2p/go-libp2p/issues/3563.
+func TestPeerSourceNilThenPeers(t *testing.T) {
+	var calledTimes atomic.Uint64
+	h := newPrivateNode(t,
+		func(context.Context, int) <-chan peer.AddrInfo {
+			if calledTimes.Add(1) == 1 {
+				return nil // no relays available on the first call
+			}
+			peerChan := make(chan peer.AddrInfo, 1)
+			defer close(peerChan)
+			r := newRelay(t)
+			t.Cleanup(func() { r.Close() })
+			peerChan <- peer.AddrInfo{ID: r.ID(), Addrs: r.Addrs()}
+			return peerChan
+		},
+		autorelay.WithMinCandidates(1),
+		autorelay.WithNumRelays(1),
+		autorelay.WithBootDelay(0),
+		autorelay.WithMinInterval(500*time.Millisecond),
+	)
+	defer h.Close()
+
+	require.Eventually(t, func() bool { return numRelays(h) > 0 }, 10*time.Second, 100*time.Millisecond)
+	require.GreaterOrEqual(t, calledTimes.Load(), uint64(2))
+}
 func TestAutoRelayAddrsEvent(t *testing.T) {
 	cl := newMockClock()
 	relays := []host.Host{newRelay(t), newRelay(t), newRelay(t), newRelay(t), newRelay(t)}

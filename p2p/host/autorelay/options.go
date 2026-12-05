@@ -19,6 +19,10 @@ import (
 // may be canceled when AutoRelay feels satisfied, it will be canceled when the
 // node is shutting down. If the context is canceled you MUST close the output
 // channel at some point.
+//
+// Returning a nil channel is treated as "no peers available right now":
+// AutoRelay will call the callback again later, subject to the rate limit
+// (see WithMinInterval).
 type PeerSource func(ctx context.Context, num int) <-chan peer.AddrInfo
 
 type config struct {
