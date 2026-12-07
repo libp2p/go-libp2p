@@ -2,6 +2,7 @@ package backoff
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -75,6 +76,62 @@ func TestExponentialBackoff(t *testing.T) {
 	b1.Reset()
 	b1.Delay()
 	checkDelay(b1, time.Millisecond*1100, t)
+}
+
+func TestExponentialBackoffSaturates(t *testing.T) {
+	const minDelay = time.Second
+	const maxDelay = 30 * time.Second
+
+	for _, tc := range []struct {
+		name   string
+		jitter Jitter
+		offset time.Duration
+	}{
+		{"no jitter", NoJitter, 0},
+		{"positive offset", NoJitter, time.Second},
+		{"full jitter", FullJitter, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewExponentialBackoff(minDelay, maxDelay, tc.jitter, time.Second, 2, tc.offset, rand.NewSource(0))()
+			rng := rand.New(rand.NewSource(0))
+
+			for attempt := range 1100 {
+				wantDuration := maxDelay
+				if attempt < 5 {
+					wantDuration = (time.Second << attempt) + tc.offset
+				}
+				want := tc.jitter(wantDuration, minDelay, maxDelay, rng)
+				if got := b.Delay(); got != want {
+					t.Fatalf("attempt %d: got %v, want %v", attempt, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestExponentialBackoffDurationLimits(t *testing.T) {
+	const halfRange = time.Duration(1 << 62)
+	const maxDelay = time.Duration(math.MaxInt64)
+
+	t.Run("offset overflows", func(t *testing.T) {
+		b := NewExponentialBackoff(0, maxDelay, NoJitter, halfRange, 2, halfRange, rand.NewSource(0))()
+		checkDelay(b, maxDelay, t)
+	})
+
+	t.Run("offset brings delay into range", func(t *testing.T) {
+		b := NewExponentialBackoff(0, maxDelay, NoJitter, halfRange, 2, -halfRange, rand.NewSource(0))()
+		checkDelay(b, 0, t)
+		checkDelay(b, halfRange, t)
+		checkDelay(b, maxDelay, t)
+	})
+
+	t.Run("negative scaled delay", func(t *testing.T) {
+		const minDelay = time.Duration(math.MinInt64)
+		b := NewExponentialBackoff(minDelay, maxDelay, NoJitter, -halfRange, 3, halfRange+1, rand.NewSource(0))()
+		checkDelay(b, time.Nanosecond, t)
+		checkDelay(b, minDelay+1, t)
+		checkDelay(b, minDelay, t)
+	})
 }
 
 func minMaxJitterTest(jitter Jitter, t *testing.T) {
