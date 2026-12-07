@@ -1,3 +1,12 @@
+// Package mdns implements libp2p peer discovery over multicast DNS, as
+// described in https://github.com/libp2p/specs/blob/master/discovery/mdns.md.
+//
+// Interoperability: per the spec, a response only needs a PTR record and one
+// or more TXT records carrying "dnsaddr=" multiaddrs; SRV, A and AAAA records
+// are optional. js-libp2p, for example, answers with a PTR record and one TXT
+// record per multiaddr in the answer section, and nothing else. The resolver
+// therefore accepts entries that have TXT records but no resolved IP address,
+// and reads the multiaddrs from all of their TXT records.
 package mdns
 
 import (
@@ -248,7 +257,10 @@ func (s *mdnsService) startResolver(ctx context.Context) {
 	}()
 	go func() {
 		defer s.resolverWG.Done()
-		if err := zeroconf.Browse(ctx, s.serviceName, mdnsDomain, entryChan); err != nil {
+		if err := zeroconf.Browse(ctx, s.serviceName, mdnsDomain, entryChan,
+			// Peers such as js-libp2p send only PTR and TXT records, without SRV/A/AAAA.
+			zeroconf.AcceptTXTOnly(),
+		); err != nil {
 			log.Debug("zeroconf browsing failed", "err", err)
 		}
 	}()
