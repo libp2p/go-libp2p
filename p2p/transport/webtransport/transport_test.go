@@ -293,6 +293,36 @@ func TestResourceManagerDialing(t *testing.T) {
 	require.EqualError(t, err, "denied")
 }
 
+func TestResourceManagerDialingInitialWindow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	rcmgr := mocknetwork.NewMockResourceManager(ctrl)
+
+	addr := ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1/webtransport")
+	p := peer.ID("foobar")
+
+	_, key := newIdentity(t)
+	cm := newConnManager(t, quicreuse.AccountInitialConnectionWindow(rcmgr))
+	tr, err := libp2pwebtransport.New(key, nil, cm, nil, rcmgr)
+	require.NoError(t, err)
+	defer tr.(io.Closer).Close()
+	l, err := tr.Listen(addr)
+	require.NoError(t, err)
+
+	addr = l.Multiaddr()
+
+	scope := mocknetwork.NewMockConnManagementScope(ctrl)
+	gomock.InOrder(
+		rcmgr.EXPECT().OpenConnection(network.DirOutbound, false, addr).Return(scope, nil),
+		scope.EXPECT().SetPeer(p),
+		scope.EXPECT().ReserveMemory(cm.InitialConnectionWindowReservation(), network.ReservationPriorityAlways).Return(errors.New("no memory")),
+		scope.EXPECT().Done(),
+	)
+
+	_, err = tr.Dial(context.Background(), addr, p)
+	require.EqualError(t, err, "no memory")
+}
+
 func TestResourceManagerListening(t *testing.T) {
 	clientID, key := newIdentity(t)
 	cl, err := libp2pwebtransport.New(key, nil, newConnManager(t), nil, &network.NullResourceManager{})

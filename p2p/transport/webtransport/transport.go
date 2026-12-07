@@ -166,6 +166,10 @@ func (t *transport) dialWithScope(ctx context.Context, raddr ma.Multiaddr, p pee
 		log.Debug("resource manager blocked outgoing connection for peer", "peer", p, "addr", raddr, "error", err)
 		return nil, err
 	}
+	if err := t.connManager.ReserveInitialConnectionWindow(scope); err != nil {
+		log.Debug("resource manager blocked the initial window of an outgoing connection", "peer", p, "addr", raddr, "error", err)
+		return nil, err
+	}
 
 	maddr, _ := ma.SplitFunc(raddr, func(c ma.Component) bool { return c.Protocol().Code == ma.P_WEBTRANSPORT })
 	sess, qconn, err := t.dial(ctx, maddr, url, sni, certHashes)

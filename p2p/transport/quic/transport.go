@@ -138,6 +138,10 @@ func (t *transport) dialWithScope(ctx context.Context, raddr ma.Multiaddr, p pee
 		log.Debug("resource manager blocked outgoing connection for peer", "peer", p, "addr", raddr, "err", err)
 		return nil, err
 	}
+	if err := t.connManager.ReserveInitialConnectionWindow(scope); err != nil {
+		log.Debug("resource manager blocked the initial window of an outgoing connection", "peer", p, "addr", raddr, "err", err)
+		return nil, err
+	}
 
 	tlsConf, keyCh := t.identity.ConfigForPeer(p)
 	ctx = quicreuse.WithAssociation(ctx, t)
