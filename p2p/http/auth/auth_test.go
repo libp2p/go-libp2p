@@ -112,10 +112,13 @@ func TestMutualAuth(t *testing.T) {
 			t.Run(ctc.name+"+"+stc.name, func(t *testing.T) {
 				ts, server := stc.serverGen(t)
 				client := ts.Client()
-				roundTripper := instrumentedRoundTripper{client.Transport, 0}
+				roundTripper := instrumentedRoundTripper{RoundTripper: client.Transport}
 				client.Transport = &roundTripper
 				requestsSent := func() int {
-					defer func() { roundTripper.timesRoundtripped = 0 }()
+					defer func() {
+						roundTripper.timesRoundtripped = 0
+						roundTripper.sentAuth = nil
+					}()
 					return roundTripper.timesRoundtripped
 				}
 
@@ -137,7 +140,7 @@ func TestMutualAuth(t *testing.T) {
 				serverID, resp, err := clientAuth.AuthenticatedDo(client, req)
 				require.NoError(t, err)
 				require.Equal(t, expectedServerID, serverID)
-				require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+				require.True(t, clientAuth.HasToken("example.com"))
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Equal(t, 2, requestsSent())
 
@@ -146,11 +149,10 @@ func TestMutualAuth(t *testing.T) {
 				require.NoError(t, err)
 				req.Host = "example.com"
 				serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
-				require.NotEmpty(t, req.Header.Get("Authorization"))
-				require.True(t, HasAuthHeader(req))
 				require.NoError(t, err)
+				require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 				require.Equal(t, expectedServerID, serverID)
-				require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+				require.True(t, clientAuth.HasToken("example.com"))
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Equal(t, 1, requestsSent(), "should only call newRequest once since we have a token")
 
@@ -171,10 +173,10 @@ func TestMutualAuth(t *testing.T) {
 					}
 					serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
 					require.NoError(t, err)
-					require.NotEmpty(t, req.Header.Get("Authorization"))
+					require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Equal(t, expectedServerID, serverID)
-					require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+					require.True(t, clientAuth.HasToken("example.com"))
 					require.Equal(t, 3, requestsSent(), "should call newRequest 3x since our token expired")
 				})
 
@@ -195,10 +197,10 @@ func TestMutualAuth(t *testing.T) {
 					req.Host = "example.com"
 					serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
 					require.NoError(t, err)
-					require.NotEmpty(t, req.Header.Get("Authorization"))
+					require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Equal(t, expectedServerID, serverID)
-					require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+					require.True(t, clientAuth.HasToken("example.com"))
 					require.Equal(t, 3, requestsSent(), "should call have sent 3 reqs since our token expired")
 				})
 
@@ -238,11 +240,23 @@ func TestBodyNotSentDuringRedirect(t *testing.T) {
 type instrumentedRoundTripper struct {
 	http.RoundTripper
 	timesRoundtripped int
+	// sentAuth is the Authorization header of each request sent.
+	sentAuth []string
 }
 
 func (irt *instrumentedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	irt.timesRoundtripped++
+	irt.sentAuth = append(irt.sentAuth, req.Header.Get("Authorization"))
 	return irt.RoundTripper.RoundTrip(req)
+}
+
+// lastSentAuth returns the Authorization header of the most recent request
+// sent, or "" if none was sent.
+func (irt *instrumentedRoundTripper) lastSentAuth() string {
+	if len(irt.sentAuth) == 0 {
+		return ""
+	}
+	return irt.sentAuth[len(irt.sentAuth)-1]
 }
 
 func (irt *instrumentedRoundTripper) TLSClientConfig() *tls.Config {
