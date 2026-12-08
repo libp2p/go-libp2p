@@ -18,6 +18,7 @@ import (
 var (
 	ErrExpiredChallenge = errors.New("challenge expired")
 	ErrExpiredToken     = errors.New("token expired")
+	ErrTokenHostname    = errors.New("token issued for a different hostname")
 	ErrInvalidHMAC      = errors.New("invalid HMAC")
 )
 
@@ -248,6 +249,10 @@ func (h *PeerIDAuthHandshakeServer) Run() error {
 
 		if !h.opaque.IsToken {
 			return errors.New("expected token, got challenge")
+		}
+
+		if h.Hostname != h.opaque.Hostname {
+			return ErrTokenHostname
 		}
 
 		if nowFn().After(h.opaque.CreatedTime.Add(h.TokenTTL)) {
