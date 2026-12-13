@@ -482,6 +482,18 @@ func (s *streamReadCloser) Close() error {
 	return s.ReadCloser.Close()
 }
 
+// streamPeerIDAuthScheme is the token-key scheme reported by stream round
+// trippers. A token bound to a peer reached over a stream can't collide with one
+// keyed from a request URL: even a URL with this scheme gives a host:port
+// target, while a stream round tripper's target is a bare peer ID.
+const streamPeerIDAuthScheme = "libp2p-stream"
+
+// PeerIDAuthEndpoint reports the peer every request goes to, since this round
+// tripper ignores the host in the URL.
+func (rt *streamRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return streamPeerIDAuthScheme, rt.server.String(), ""
+}
+
 func (rt *streamRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	ctx := context.Background()
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(WellKnownRequestTimeout))
@@ -676,6 +688,23 @@ func (rt *roundTripperForSpecificServer) RoundTrip(r *http.Request) (*http.Respo
 	return rt.RoundTripper.RoundTrip(r)
 }
 
+// PeerIDAuthEndpoint reports where every request goes, so that peer ID auth
+// tokens are only reused with this endpoint.
+func (rt *roundTripperForSpecificServer) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.targetServerAddr, rt.sni
+}
+
+// knownEndpointRoundTripper tells peer ID auth which endpoint a multiaddr request
+// goes to, since its TLS server name can differ from the URL host.
+type knownEndpointRoundTripper struct {
+	http.RoundTripper
+	scheme, target, sni string
+}
+
+func (rt knownEndpointRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.target, rt.sni
+}
+
 func (rt *roundTripperForSpecificServer) CloseIdleConnections() {
 	if rt.ownRoundtripper {
 		// Safe to close idle connections, since we own the RoundTripper. We
@@ -706,6 +735,19 @@ func (rt *namespacedRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	}
 
 	return nil, fmt.Errorf("can not get peer protocol map. Inner roundtripper does not implement GetPeerMetadata")
+}
+
+// PeerIDAuthEndpoint reports the endpoint of the wrapped round tripper. It is
+// empty if that is unknown, so peer ID auth tokens are not reused.
+// Falling back to req.URL would let a token be reused with an endpoint that only
+// shares the URL host, so without one every request runs a fresh handshake.
+func (rt *namespacedRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	if e, ok := rt.RoundTripper.(interface {
+		PeerIDAuthEndpoint() (string, string, string)
+	}); ok {
+		return e.PeerIDAuthEndpoint()
+	}
+	return "", "", ""
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -794,7 +836,13 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 		if r.Host == "" {
 			r.Host = r.URL.Host
 		}
-		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasToken(r.Host) {
+		// Only reuse a token obtained from this exact endpoint. Gating on the
+		// hostname alone would, once any token for the host existed, run a
+		// handshake for every http(s) request to it, which fails against an
+		// endpoint that doesn't speak peer ID auth (e.g. a public page on the
+		// same server). A request without a token for its endpoint is sent
+		// unauthenticated.
+		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasTokenForRequest(h.DefaultClientRoundTripper, r) {
 			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(h.DefaultClientRoundTripper, r)
 			if err != nil {
 				return nil, err
@@ -857,11 +905,17 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 
 			if r.Host == "" {
-				// Missing a host header. Default to what we parsed earlier
+				// Missing a host header. Over TLS, default to the server name, as
+				// NewConstrainedRoundTripper does: a peer ID auth server only
+				// accepts a Host equal to it.
 				r.Host = u.Host
+				if parsed.useHTTPS {
+					r.Host = parsed.sni
+				}
 			}
 
-			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(rt, r)
+			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}
+			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(authRT, r)
 			if err != nil {
 				return nil, err
 			}
