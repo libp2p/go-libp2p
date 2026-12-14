@@ -63,6 +63,14 @@ func TestCertificateVerification(t *testing.T) {
 		require.NoError(t, verifyRawCerts([][]byte{validCert.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, validCert.Raw)}))
 	})
 
+	t.Run("accepting the leaf when extra certificates are appended", func(t *testing.T) {
+		leaf := generateCertWithKey(t, ecdsaKey, now, now.Add(14*24*time.Hour))
+		// An RSA cert is appended. If the check looked at anything other than the
+		// leaf it would reject this; pinning the leaf must still succeed.
+		appended := generateCertWithKey(t, rsaKey, now, now.Add(14*24*time.Hour))
+		require.NoError(t, verifyRawCerts([][]byte{leaf.Raw, appended.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, leaf.Raw)}))
+	})
+
 	for _, tc := range [...]struct {
 		name   string
 		cert   *x509.Certificate
@@ -96,6 +104,10 @@ func TestCertificateVerification(t *testing.T) {
 		})
 	}
 
+	pinnedKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	pinnedCert := generateCertWithKey(t, pinnedKey, now, now.Add(14*24*time.Hour))
+
 	for _, tc := range [...]struct {
 		name   string
 		certs  [][]byte
@@ -117,6 +129,20 @@ func TestCertificateVerification(t *testing.T) {
 			name:   "hash mismatch",
 			certs:  [][]byte{generateCertWithKey(t, ecdsaKey, now, now.Add(15*24*time.Hour)).Raw},
 			hashes: []multihash.DecodedMultihash{sha256Multihash(t, []byte("foobar"))},
+			errStr: "cert hash not found",
+		},
+		{
+			// The certhash must pin the leaf (rawCerts[0]), whose key signs the
+			// handshake, not some other certificate appended to the chain.
+			name:   "certhash only matches a non-leaf certificate in the chain",
+			certs:  [][]byte{generateCertWithKey(t, ecdsaKey, now, now.Add(time.Hour)).Raw, pinnedCert.Raw},
+			hashes: []multihash.DecodedMultihash{sha256Multihash(t, pinnedCert.Raw)},
+			errStr: "cert hash not found",
+		},
+		{
+			name:   "certhash matches a non-leaf certificate in a longer chain",
+			certs:  [][]byte{generateCertWithKey(t, ecdsaKey, now, now.Add(time.Hour)).Raw, generateCertWithKey(t, ecdsaKey, now, now.Add(time.Hour)).Raw, pinnedCert.Raw},
+			hashes: []multihash.DecodedMultihash{sha256Multihash(t, pinnedCert.Raw)},
 			errStr: "cert hash not found",
 		},
 	} {
