@@ -75,7 +75,7 @@ func TestConnCloseResetsAfterTimeout(t *testing.T) {
 	require.NoError(t, c.Close())
 	select {
 	case err := <-readErr:
-		require.Error(t, err)
+		require.ErrorIs(t, err, net.ErrClosed)
 	case <-time.After(time.Second):
 		t.Fatal("Close didn't interrupt the Read")
 	}
@@ -92,4 +92,27 @@ func TestConnCloseResetsAfterTimeout(t *testing.T) {
 		_, err := rs.Write([]byte("x"))
 		return err != nil
 	}, 5*time.Second, 20*time.Millisecond, "stream wasn't reset after closeTimeout")
+}
+
+// A deadline set while Close runs doesn't undo the interrupt of a Read.
+func TestConnCloseInterruptsReadDespiteDeadlineSetter(t *testing.T) {
+	c, _ := connOverStream(t)
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		readErr <- err
+	}()
+	go func() {
+		for c.SetReadDeadline(time.Time{}) == nil {
+		}
+	}()
+	time.Sleep(20 * time.Millisecond) // let the Read block
+	require.NoError(t, c.Close())
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Read is still blocked after Close")
+	}
 }

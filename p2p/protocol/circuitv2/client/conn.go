@@ -38,9 +38,10 @@ type Conn struct {
 
 	client *Client
 
-	closeOnce sync.Once
-	closed    atomic.Bool
-	readMu    sync.Mutex // held while reading from stream
+	closeOnce  sync.Once
+	closed     atomic.Bool
+	readMu     sync.Mutex // held while reading from stream
+	deadlineMu sync.Mutex // keeps a deadline setter from undoing the interrupt in Close
 }
 
 type NetAddr struct {
@@ -61,8 +62,9 @@ func (n *NetAddr) String() string {
 // Conn interface
 var _ manet.Conn = (*Conn)(nil)
 
-// Close closes the write side of the stream to the relay, and resets the
-// stream once the remote side has closed its end or closeTimeout has passed.
+// Close closes the write side of the stream to the relay. The stream is closed
+// once the remote side has closed its end, and reset if that hasn't happened
+// after closeTimeout.
 //
 // Resetting the stream right away would drop what was written last, here or
 // at the relay. That is the muxer's GoAway frame with the error code, when the
@@ -70,13 +72,16 @@ var _ manet.Conn = (*Conn)(nil)
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.untagHop()
+		c.deadlineMu.Lock()
+		c.closed.Store(true)
 		if err := c.stream.CloseWrite(); err != nil {
+			c.deadlineMu.Unlock()
 			c.stream.Reset()
 			return
 		}
-		c.closed.Store(true)
 		// Interrupt a Read in progress.
 		c.stream.SetReadDeadline(time.Now())
+		c.deadlineMu.Unlock()
 		go c.waitForRemoteClose()
 	})
 	return nil
@@ -107,7 +112,11 @@ func (c *Conn) Read(buf []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	return c.stream.Read(buf)
+	n, err := c.stream.Read(buf)
+	if err != nil && c.closed.Load() {
+		err = net.ErrClosed // interrupted by Close
+	}
+	return n, err
 }
 
 func (c *Conn) Write(buf []byte) (int, error) {
@@ -115,6 +124,8 @@ func (c *Conn) Write(buf []byte) (int, error) {
 }
 
 func (c *Conn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
@@ -122,6 +133,8 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
