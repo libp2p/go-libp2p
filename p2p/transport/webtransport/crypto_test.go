@@ -2,22 +2,32 @@ package libp2pwebtransport
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"io"
 	"math/big"
 	mrand "math/rand"
+	"net"
 	"testing"
 	"time"
 
 	ic "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
+	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multihash"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -176,4 +186,59 @@ func TestDeterministicCertHashes(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, keyBytes, keyBytes2)
 	}
+}
+
+// A session cache set with WithTLSClientConfig must not let a dial resume an
+// earlier session and skip the certhash check. go-libp2p listeners don't issue
+// session tickets, so the server here is a plain QUIC server that does.
+func TestCertHashCheckedWithSessionCache(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert := generateCertWithKey(t, key, time.Now(), time.Now().Add(13*24*time.Hour))
+	// The client only gets as far as waiting for HTTP/3 settings if the server
+	// offers these QUIC features.
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}},
+		NextProtos:   []string{http3.NextProtoH3},
+	}, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			if _, err := ln.Accept(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+
+	clientKey, _, err := ic.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(clientKey) // these dials never reach the peer ID check
+	require.NoError(t, err)
+	cm, err := quicreuse.NewConnManager(quic.StatelessResetKey{}, quic.TokenGeneratorKey{})
+	require.NoError(t, err)
+	defer cm.Close()
+	tr, err := New(clientKey, nil, cm, nil, &network.NullResourceManager{},
+		WithTLSClientConfig(&tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(1)}))
+	require.NoError(t, err)
+	defer tr.(io.Closer).Close()
+
+	addr := ma.StringCast(fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/webtransport", ln.Addr().(*net.UDPAddr).Port))
+	dial := func(pinned []byte) error {
+		hash := sha256.Sum256(pinned)
+		certhash, err := addrComponentForCert(hash[:])
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err = tr.Dial(ctx, addr.Encapsulate(certhash), serverID)
+		return err
+	}
+
+	// The first dial pins the server's certificate, so the TLS handshake
+	// succeeds and the server issues a session ticket. The dial then times out
+	// waiting for HTTP/3 settings, as the server doesn't speak HTTP/3.
+	require.ErrorIs(t, dial(cert.Raw), context.DeadlineExceeded)
+	// A dial that pins another certificate must fail the certhash check.
+	var mismatch ErrCertHashMismatch
+	require.ErrorAs(t, dial([]byte("foobar")), &mismatch)
 }
