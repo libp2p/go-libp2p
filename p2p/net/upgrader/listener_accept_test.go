@@ -94,7 +94,7 @@ func TestAcceptReleasesScopeOfClosedConn(t *testing.T) {
 	require.NoError(t, err)
 
 	liveConn := &transportConn{MuxedConn: &closedMuxedConn{}, scope: live}
-	got, err := acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: dead}, liveConn)
+	got, err := acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: dead, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}}, liveConn)
 	require.NoError(t, err)
 	require.Same(t, liveConn, got)
 
@@ -144,7 +144,7 @@ func TestAcceptReleasesPerIPLimitOfClosedConn(t *testing.T) {
 	for i := range 20 {
 		s, err := rm.OpenConnection(network.DirInbound, true, addr)
 		require.NoErrorf(t, err, "IP refused after %d conns closed before Accept", i)
-		_, err = acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: s})
+		_, err = acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: s, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}})
 		require.Error(t, err)
 		require.Eventually(t, func() bool { return systemStat(t, rm).NumConnsInbound == 0 }, 5*time.Second, time.Millisecond)
 	}
@@ -162,7 +162,7 @@ func TestAcceptDoesNotBlockOnClose(t *testing.T) {
 	liveConn := &transportConn{MuxedConn: &closedMuxedConn{}, scope: &network.NullScope{}}
 	done := make(chan transport.CapableConn, 1)
 	go func() {
-		c, _ := acceptFrom(&transportConn{MuxedConn: &blockingCloseConn{closedMuxedConn{closed: true}, unblock}, scope: dead}, liveConn)
+		c, _ := acceptFrom(&transportConn{MuxedConn: &blockingCloseConn{closedMuxedConn{closed: true}, unblock}, scope: dead, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}}, liveConn)
 		done <- c
 	}()
 	select {
