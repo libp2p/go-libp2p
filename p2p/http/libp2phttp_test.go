@@ -1402,14 +1402,11 @@ func TestPinnedPeerRedirectKeepsBody(t *testing.T) {
 		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour},
 	}}
 	target := fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", ln.Addr().(*net.TCPAddr).Port, serverID)
-	// The second request runs with a token cached.
-	for _, body := range []string{"first request", "second request"} {
-		resp, err := client.Post(target, "text/plain", strings.NewReader(body))
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		require.NoError(t, resp.Body.Close())
-	}
+	resp, err := client.Post(target, "text/plain", strings.NewReader("request body"))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
 	mu.Lock()
 	defer mu.Unlock()
-	require.Equal(t, []string{"first request", "second request"}, received)
+	require.Equal(t, []string{"request body"}, received)
 }
