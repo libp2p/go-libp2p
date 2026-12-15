@@ -171,6 +171,9 @@ func (a *ClientPeerIDAuth) AuthenticateServerWithRoundTripper(rt http.RoundTripp
 		// We didn't have a handshake token, so we initiate the handshake.
 		// If our token was rejected, the server initiates the handshake.
 		handshake.SetInitiateChallenge()
+		// Clear the body on a copy: http.Client builds a 307 or 308 redirect
+		// from the caller's request.
+		req = req.Clone(req.Context())
 	}
 
 	serverPeerID, resp, err := a.runHandshake(rt, req, clearBody(req), &handshake)

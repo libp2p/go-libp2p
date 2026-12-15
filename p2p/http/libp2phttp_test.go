@@ -1361,3 +1361,55 @@ func TestPinnedPeerConcurrent(t *testing.T) {
 	defer mu.Unlock()
 	require.Equal(t, want, handled)
 }
+
+// TestPinnedPeerRedirectKeepsBody checks that when the pinned server answers a
+// request with a 307, the redirected request still carries the body.
+func TestPinnedPeerRedirectKeepsBody(t *testing.T) {
+	serverSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverSK)
+	require.NoError(t, err)
+
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: &httpauth.ServerPeerIDAuth{
+		PrivKey:         serverSK,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next: func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/upload" {
+				http.Redirect(w, r, "/upload-moved", http.StatusTemporaryRedirect)
+				return
+			}
+			b, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			mu.Lock()
+			received = append(received, string(b))
+			mu.Unlock()
+		},
+	}}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+
+	clientSK, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	client := &http.Client{Transport: &libp2phttp.Host{
+		ClientPeerIDAuth: &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour},
+	}}
+	target := fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", ln.Addr().(*net.TCPAddr).Port, serverID)
+	// The second request runs with a token cached.
+	for _, body := range []string{"first request", "second request"} {
+		resp, err := client.Post(target, "text/plain", strings.NewReader(body))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.NoError(t, resp.Body.Close())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"first request", "second request"}, received)
+}
