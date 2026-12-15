@@ -126,7 +126,8 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 }
 
 // AuthenticateServerWithRoundTripper is like AuthenticateWithRoundTripper, but
-// fails with sec.ErrPeerIDMismatch if the server is not serverID. Only the body
+// fails unless the server proves it is serverID; a server presenting another
+// key fails with sec.ErrPeerIDMismatch. Only the body
 // waits for the server to be verified; the method, URL and headers are sent
 // with the first request. It doesn't use cached bearer tokens, since a server
 // accepting one doesn't prove who it is. An empty serverID accepts any server.
