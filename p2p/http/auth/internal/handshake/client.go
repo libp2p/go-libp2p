@@ -89,6 +89,7 @@ func (h *PeerIDAuthHandshakeClient) ParseHeader(header http.Header) error {
 
 func (h *PeerIDAuthHandshakeClient) Run() error {
 	// Checked here, not in ParseHeader, because callers ignore ParseHeader's error.
+	// The server's signature isn't verified yet, so Actual is only the key it claims.
 	if h.ExpectedServerID != "" && h.serverPeerID != "" && h.serverPeerID != h.ExpectedServerID {
 		return sec.ErrPeerIDMismatch{Expected: h.ExpectedServerID, Actual: h.serverPeerID}
 	}
