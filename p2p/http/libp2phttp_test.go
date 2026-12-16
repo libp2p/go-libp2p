@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
@@ -1148,6 +1149,49 @@ func TestAuthenticatedRequest(t *testing.T) {
 		})
 	}
 }
+
+// TestNamespacedClientEmptyProtocolPath checks that a server advertising an
+// empty path for a protocol in its .well-known resource can't crash the client.
+func TestNamespacedClientEmptyProtocolPath(t *testing.T) {
+	const proto = "/my-proto/1"
+	for _, tc := range []struct{ wellKnown, want string }{
+		// An empty path is treated like "/": the protocol is mounted at the root.
+		{`{"/my-proto/1":{"path":""}}`, "/foo"},
+		{`{"/my-proto/1":{}}`, "/foo"},
+		{`{"/my-proto/1":null}`, "/foo"},
+		{`{"/my-proto/1":{"path":"/p/"}}`, "/p/foo"},
+	} {
+		t.Run(tc.wellKnown, func(t *testing.T) {
+			var gotPath string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == libp2phttp.WellKnownProtocols {
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte(tc.wellKnown))
+					return
+				}
+				gotPath = r.URL.Path
+			}))
+			defer ts.Close()
+
+			_, port, err := net.SplitHostPort(ts.Listener.Addr().String())
+			require.NoError(t, err)
+			serverInfo := peer.AddrInfo{Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/" + port + "/http")}}
+
+			var clientHost libp2phttp.Host
+			var client http.Client
+			require.NotPanics(t, func() {
+				client, err = clientHost.NamespacedClient(proto, serverInfo)
+			})
+			require.NoError(t, err)
+
+			resp, err := client.Get("/foo")
+			require.NoError(t, err)
+			resp.Body.Close()
+			require.Equal(t, tc.want, gotPath)
+		})
+	}
+}
+
 func newTestKey(t *testing.T) (crypto.PrivKey, peer.ID) {
 	t.Helper()
 	sk, _, err := crypto.GenerateEd25519Key(rand.Reader)
