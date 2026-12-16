@@ -1,11 +1,11 @@
 module github.com/libp2p/go-libp2p/examples/pubsub/chat
 
-go 1.26.6
+go 1.26.0
 
 require (
 	github.com/libp2p/go-libp2p v0.53.0
 	github.com/libp2p/go-libp2p-kad-dht v0.25.1
-	github.com/libp2p/go-libp2p-pubsub v0.19.0
+	github.com/libp2p/go-libp2p-pubsub v0.18.0
 )
 
 require (

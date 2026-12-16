@@ -1,12 +1,12 @@
 module github.com/libp2p/go-libp2p/examples/ipfs-camp-2019
 
-go 1.26.6
+go 1.26.0
 
 require (
 	github.com/gogo/protobuf v1.3.2
 	github.com/libp2p/go-libp2p v0.53.0
 	github.com/libp2p/go-libp2p-kad-dht v0.25.1
-	github.com/libp2p/go-libp2p-pubsub v0.19.0
+	github.com/libp2p/go-libp2p-pubsub v0.18.0
 	github.com/multiformats/go-multiaddr v0.16.1
 )
 
