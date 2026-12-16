@@ -915,7 +915,7 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 
 			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}
-			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(authRT, r)
+			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateServerWithRoundTripper(authRT, r, parsed.peer)
 			if err != nil {
 				return nil, err
 			}

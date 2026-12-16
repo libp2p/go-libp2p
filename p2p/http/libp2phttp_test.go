@@ -20,6 +20,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	host "github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
 	libp2phttp "github.com/libp2p/go-libp2p/p2p/http"
 	httpauth "github.com/libp2p/go-libp2p/p2p/http/auth"
 	httpping "github.com/libp2p/go-libp2p/p2p/http/ping"
@@ -1145,4 +1147,225 @@ func TestAuthenticatedRequest(t *testing.T) {
 			require.Equal(t, clientID.String(), string(body))
 		})
 	}
+}
+func newTestKey(t *testing.T) (crypto.PrivKey, peer.ID) {
+	t.Helper()
+	sk, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	id, err := peer.IDFromPrivateKey(sk)
+	require.NoError(t, err)
+	return sk, id
+}
+
+// newTestAuth returns a peer ID auth handler for plain HTTP that calls next.
+func newTestAuth(sk crypto.PrivKey, next func(peer.ID, http.ResponseWriter, *http.Request)) *httpauth.ServerPeerIDAuth {
+	return &httpauth.ServerPeerIDAuth{
+		PrivKey:         sk,
+		TokenTTL:        time.Hour,
+		NoTLS:           true,
+		ValidHostnameFn: func(string) bool { return true },
+		Next:            next,
+	}
+}
+
+// serveTest serves h on a local port until the test ends.
+func serveTest(t *testing.T, h http.Handler) (*net.TCPAddr, *http.Server) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := &http.Server{Handler: h}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+	return ln.Addr().(*net.TCPAddr), server
+}
+
+// newPinnedTestClient returns a client whose Host authenticates servers with a new key.
+func newPinnedTestClient(t *testing.T, rt *http.Transport) (*http.Client, *httpauth.ClientPeerIDAuth) {
+	t.Helper()
+	clientSK, _ := newTestKey(t)
+	clientAuth := &httpauth.ClientPeerIDAuth{PrivKey: clientSK, TokenTTL: time.Hour}
+	return &http.Client{Transport: &libp2phttp.Host{ClientPeerIDAuth: clientAuth, DefaultClientRoundTripper: rt}}, clientAuth
+}
+
+func pinnedTarget(addr *net.TCPAddr, pinned peer.ID) string {
+	return fmt.Sprintf("multiaddr:/ip4/127.0.0.1/tcp/%d/http/p2p/%s/http-path/upload", addr.Port, pinned)
+}
+
+// TestPinnedPeerMismatchDoesNotSendBody checks that a request pinned to a peer
+// ID fails, without sending the body, when a server with another key answers.
+func TestPinnedPeerMismatchDoesNotSendBody(t *testing.T) {
+	serverSK, serverID := newTestKey(t)
+	_, pinnedID := newTestKey(t)
+
+	var (
+		mu         sync.Mutex
+		bodies     []string
+		handlerRan bool
+	)
+	auth := newTestAuth(serverSK, func(peer.ID, http.ResponseWriter, *http.Request) {
+		mu.Lock()
+		handlerRan = true
+		mu.Unlock()
+	})
+	addr, _ := serveTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		auth.ServeHTTP(w, r)
+	}))
+
+	client, _ := newPinnedTestClient(t, nil)
+	resp, err := client.Post(pinnedTarget(addr, pinnedID), "text/plain", strings.NewReader("request body"))
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{""}, bodies, "the server should only get the handshake request, without the body")
+	require.False(t, handlerRan)
+	var mismatch sec.ErrPeerIDMismatch
+	require.ErrorAs(t, err, &mismatch)
+	require.Equal(t, sec.ErrPeerIDMismatch{Expected: pinnedID, Actual: serverID}, mismatch)
+}
+
+// TestPinnedPeerDoesNotReuseTokenOnNewEndpoint checks that when another server
+// takes over the address of a server we have a token for, a pinned request
+// fails without sending it the body or the token.
+func TestPinnedPeerDoesNotReuseTokenOnNewEndpoint(t *testing.T) {
+	serverSK, serverID := newTestKey(t)
+	addr, server := serveTest(t, newTestAuth(serverSK, func(_ peer.ID, _ http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+	}))
+
+	transport := &http.Transport{}
+	client, clientAuth := newPinnedTestClient(t, transport)
+	target := pinnedTarget(addr, serverID)
+
+	resp, err := client.Post(target, "text/plain", strings.NewReader("first request"))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.True(t, clientAuth.HasToken(addr.String()))
+
+	// A plain HTTP server takes over the address. Drop the old connection, as
+	// any endpoint change would.
+	require.NoError(t, server.Close())
+	transport.CloseIdleConnections()
+	var (
+		mu     sync.Mutex
+		auths  []string
+		bodies []string
+	)
+	newLn, err := net.Listen("tcp", addr.String())
+	require.NoError(t, err)
+	newServer := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+	})}
+	go newServer.Serve(newLn)
+	t.Cleanup(func() { newServer.Close() })
+
+	resp, err = client.Post(target, "text/plain", strings.NewReader("second request"))
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{""}, bodies, "the new server should only get the handshake request, without the body")
+	require.NotContains(t, auths[0], "bearer=")
+	require.Error(t, err)
+}
+
+// TestPinnedPeerConcurrent sends concurrent requests, half pinned to the
+// server's peer ID and half to another one. Only the first half may reach the
+// handler, each request exactly once.
+func TestPinnedPeerConcurrent(t *testing.T) {
+	serverSK, serverID := newTestKey(t)
+	_, otherID := newTestKey(t)
+
+	var (
+		mu      sync.Mutex
+		handled = make(map[string]int)
+	)
+	addr, _ := serveTest(t, newTestAuth(serverSK, func(_ peer.ID, _ http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		handled[string(b)]++
+		mu.Unlock()
+	}))
+	client, _ := newPinnedTestClient(t, nil)
+
+	// Cache a token first, so pinned requests could use it.
+	resp, err := client.Post(pinnedTarget(addr, serverID), "text/plain", strings.NewReader("first request"))
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	const n = 20
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			pinned := serverID
+			if i%2 == 1 {
+				pinned = otherID
+			}
+			resp, err := client.Post(pinnedTarget(addr, pinned), "text/plain", strings.NewReader(fmt.Sprintf("request %d", i)))
+			if pinned == otherID {
+				var mismatch sec.ErrPeerIDMismatch
+				assert.ErrorAs(t, err, &mismatch)
+				return
+			}
+			if assert.NoError(t, err) {
+				assert.Equal(t, serverID, libp2phttp.ServerPeerID(resp))
+				resp.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+
+	want := map[string]int{"first request": 1}
+	for i := 0; i < n; i += 2 {
+		want[fmt.Sprintf("request %d", i)] = 1
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, want, handled)
+}
+
+// TestPinnedPeerRedirectKeepsBody checks that when the pinned server answers a
+// request with a 307, the redirected request still carries the body.
+func TestPinnedPeerRedirectKeepsBody(t *testing.T) {
+	serverSK, serverID := newTestKey(t)
+
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, _ := serveTest(t, newTestAuth(serverSK, func(_ peer.ID, w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/upload" {
+			http.Redirect(w, r, "/upload-moved", http.StatusTemporaryRedirect)
+			return
+		}
+		b, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		mu.Lock()
+		received = append(received, string(b))
+		mu.Unlock()
+	}))
+
+	client, _ := newPinnedTestClient(t, nil)
+	resp, err := client.Post(pinnedTarget(addr, serverID), "text/plain", strings.NewReader("request body"))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"request body"}, received)
 }
