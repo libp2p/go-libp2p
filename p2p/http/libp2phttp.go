@@ -777,11 +777,10 @@ func (h *Host) NamespaceRoundTripper(roundtripper http.RoundTripper, p protocol.
 		return &namespacedRoundTripper{}, fmt.Errorf("no protocol %s for server %s", p, server)
 	}
 
-	path := v.Path
-	if path[len(path)-1] == '/' {
-		// Trim the trailing slash, since it's common to make requests starting with a leading forward slash for the path
-		path = path[:len(path)-1]
-	}
+	// Trim the trailing slash, since it's common to make requests starting
+	// with a leading forward slash for the path. v.Path comes from the server
+	// and may be empty, which, like "/", means the root.
+	path := strings.TrimSuffix(v.Path, "/")
 
 	u, err := url.Parse(path)
 	if err != nil {
@@ -915,7 +914,7 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 
 			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}
-			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(authRT, r)
+			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateServerWithRoundTripper(authRT, r, parsed.peer)
 			if err != nil {
 				return nil, err
 			}
