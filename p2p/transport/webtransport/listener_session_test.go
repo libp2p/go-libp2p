@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/connmgr"
 	ic "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -46,7 +47,7 @@ func (s *countingScope) Done() { s.m.done.Add(1) }
 
 // sessionTestSetup starts a listener and returns a raw WebTransport client
 // connection to it, so a test can open several sessions on one QUIC connection.
-func sessionTestSetup(t *testing.T, rcmgr network.ResourceManager, opts ...quicreuse.Option) (tpt.Listener, peer.ID, *quic.Conn, *webtransport.ClientConn) {
+func sessionTestSetup(t *testing.T, rcmgr network.ResourceManager, gater connmgr.ConnectionGater, opts ...quicreuse.Option) (tpt.Listener, peer.ID, *quic.Conn, *webtransport.ClientConn) {
 	t.Helper()
 	key, _, err := ic.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
@@ -55,7 +56,7 @@ func sessionTestSetup(t *testing.T, rcmgr network.ResourceManager, opts ...quicr
 	cm, err := quicreuse.NewConnManager(quic.StatelessResetKey{}, quic.TokenGeneratorKey{}, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { cm.Close() })
-	tr, err := New(key, nil, cm, nil, rcmgr)
+	tr, err := New(key, nil, cm, gater, rcmgr)
 	require.NoError(t, err)
 	t.Cleanup(func() { tr.(interface{ Close() error }).Close() })
 	ln, err := tr.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1/webtransport"))
@@ -89,7 +90,7 @@ func connContextSetup(t *testing.T) (tpt.Listener, peer.ID, *quic.Conn, *webtran
 	rm, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(rcmgr.InfiniteLimits))
 	require.NoError(t, err)
 	t.Cleanup(func() { rm.Close() })
-	ln, serverID, qconn, cc := sessionTestSetup(t, rm, quicreuse.ConnContext(func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+	ln, serverID, qconn, cc := sessionTestSetup(t, rm, nil, quicreuse.ConnContext(func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 		addr, err := quicreuse.ToQuicMultiaddr(info.RemoteAddr, quic.Version1)
 		if err != nil {
 			return ctx, err
@@ -117,16 +118,7 @@ func connContextSetup(t *testing.T) (tpt.Listener, peer.ID, *quic.Conn, *webtran
 // the listener accepts for it.
 func establish(t *testing.T, sess *webtransport.Session, ln tpt.Listener, serverID peer.ID) tpt.CapableConn {
 	t.Helper()
-	str, err := sess.OpenStreamSync(context.Background())
-	require.NoError(t, err)
-	clientKey, _, err := ic.GenerateEd25519Key(rand.Reader)
-	require.NoError(t, err)
-	n, err := noise.New(noise.ID, clientKey, nil)
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = n.SecureOutbound(ctx, webtransportStream{Stream: str, wsess: sess}, serverID)
-	require.NoError(t, err)
+	secure(t, sess, serverID)
 
 	accepted := make(chan tpt.CapableConn, 1)
 	go func() {
@@ -142,6 +134,21 @@ func establish(t *testing.T, sess *webtransport.Session, ln tpt.Listener, server
 		t.Fatal("session not accepted")
 		return nil
 	}
+}
+
+// secure runs the client side of the Noise handshake on sess.
+func secure(t *testing.T, sess *webtransport.Session, serverID peer.ID) {
+	t.Helper()
+	str, err := sess.OpenStreamSync(context.Background())
+	require.NoError(t, err)
+	clientKey, _, err := ic.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	n, err := noise.New(noise.ID, clientKey, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = n.SecureOutbound(ctx, webtransportStream{Stream: str, wsess: sess}, serverID)
+	require.NoError(t, err)
 }
 
 // failHandshake makes the server's Noise handshake on sess fail.
@@ -186,7 +193,7 @@ func openSession(cc *webtransport.ClientConn, ln tpt.Listener) (*webtransport.Se
 // QUIC connection has to be closed with it.
 func TestFailedSessionClosesConnection(t *testing.T) {
 	rcmgr := &countingRcmgr{}
-	ln, _, qconn, cc := sessionTestSetup(t, rcmgr)
+	ln, _, qconn, cc := sessionTestSetup(t, rcmgr, nil)
 
 	sess, err := openSession(cc, ln)
 	require.NoError(t, err)
@@ -208,7 +215,7 @@ func TestFailedSessionClosesConnection(t *testing.T) {
 // refusing it doesn't release the scope of the established connection.
 func TestSecondSessionOnConnectionRefused(t *testing.T) {
 	rcmgr := &countingRcmgr{}
-	ln, serverID, qconn, cc := sessionTestSetup(t, rcmgr)
+	ln, serverID, qconn, cc := sessionTestSetup(t, rcmgr, nil)
 
 	sess, err := openSession(cc, ln)
 	require.NoError(t, err)
@@ -286,4 +293,31 @@ func TestConnScopeKeptWithConcurrentSessions(t *testing.T) {
 
 	require.NoError(t, conn.Close())
 	require.Eventually(t, func() bool { return inbound() == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// refuseSecured refuses every inbound connection once it is secured.
+type refuseSecured struct{ connmgr.ConnectionGater }
+
+func (refuseSecured) InterceptAccept(network.ConnMultiaddrs) bool { return true }
+func (refuseSecured) InterceptSecured(network.Direction, peer.ID, network.ConnMultiaddrs) bool {
+	return false
+}
+
+// A session the gater refuses closes its QUIC connection with the gating error code.
+func TestGatedSessionClosesConnectionWithGatingCode(t *testing.T) {
+	ln, serverID, qconn, cc := sessionTestSetup(t, &network.NullResourceManager{}, refuseSecured{})
+
+	sess, err := openSession(cc, ln)
+	require.NoError(t, err)
+	secure(t, sess, serverID)
+
+	select {
+	case <-qconn.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection still open after the gater refused its session")
+	}
+	var appErr *quic.ApplicationError
+	require.ErrorAs(t, context.Cause(qconn.Context()), &appErr)
+	require.True(t, appErr.Remote)
+	require.EqualValues(t, errorCodeConnectionGating, appErr.ErrorCode)
 }
