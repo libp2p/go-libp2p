@@ -68,7 +68,7 @@ func sessionTestSetup(t *testing.T, rcmgr network.ResourceManager, gater connmgr
 	t.Cleanup(func() { p.Close() })
 	qconn, err := quic.Dial(context.Background(), p, ln.Addr(),
 		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}},
-		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, RequireStreamCreditRelease: true},
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { qconn.CloseWithError(0, "") })

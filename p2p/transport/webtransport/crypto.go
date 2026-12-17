@@ -40,6 +40,9 @@ func getTLSConf(key ic.PrivKey, start, end time.Time) (*tls.Config, error) {
 			Leaf:        cert,
 		}},
 		NextProtos: []string{http3.NextProtoH3},
+		// The quicreuse listener config disables tickets, so crypto/tls has no
+		// ticket keys. It checks only this config before it sends a ticket.
+		SessionTicketsDisabled: true,
 	}, nil
 }
 

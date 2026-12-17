@@ -25,7 +25,6 @@ import (
 	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/multiformats/go-multibase"
 	"github.com/multiformats/go-multihash"
-	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -882,12 +881,64 @@ func TestTransportWebRTC_PeerConnectionDTLSFailed(t *testing.T) {
 	require.Nil(t, conn)
 }
 
-func newUDPConnLocalhost(t testing.TB) *net.UDPConn {
+// udpProxy forwards UDP packets between clients and a server.
+// It drops all packets while drop is set.
+type udpProxy struct {
+	conn       *net.UDPConn
+	serverAddr *net.UDPAddr
+	drop       atomic.Bool
+}
+
+func newUDPProxy(t testing.TB, serverAddr *net.UDPAddr) *udpProxy {
 	t.Helper()
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
-	return conn
+	p := &udpProxy{conn: conn, serverAddr: serverAddr}
+	go p.run()
+	return p
+}
+
+func (p *udpProxy) run() {
+	servers := make(map[string]*net.UDPConn)
+	defer func() {
+		for _, c := range servers {
+			c.Close()
+		}
+	}()
+	buf := make([]byte, 1<<16)
+	for {
+		n, client, err := p.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if p.drop.Load() {
+			continue
+		}
+		server, ok := servers[client.String()]
+		if !ok {
+			server, err = net.DialUDP("udp", nil, p.serverAddr)
+			if err != nil {
+				return
+			}
+			servers[client.String()] = server
+			go p.toClient(server, client)
+		}
+		server.Write(buf[:n])
+	}
+}
+
+func (p *udpProxy) toClient(server *net.UDPConn, client *net.UDPAddr) {
+	buf := make([]byte, 1<<16)
+	for {
+		n, err := server.Read(buf)
+		if err != nil {
+			return
+		}
+		if !p.drop.Load() {
+			p.conn.WriteToUDP(buf[:n], client)
+		}
+	}
 }
 
 func TestConnectionTimeoutOnListener(t *testing.T) {
@@ -901,20 +952,13 @@ func TestConnectionTimeoutOnListener(t *testing.T) {
 	require.NoError(t, err)
 	defer ln.Close()
 
-	var drop atomic.Bool
-	proxy := quicproxy.Proxy{
-		Conn:       newUDPConnLocalhost(t),
-		ServerAddr: ln.Addr().(*net.UDPAddr),
-		DropPacket: func(_ quicproxy.Direction, _, _ net.Addr, _ []byte) bool { return drop.Load() },
-	}
-	require.NoError(t, proxy.Start())
-	defer proxy.Close()
+	proxy := newUDPProxy(t, ln.Addr().(*net.UDPAddr))
 
 	tr1, connectingPeer := getTransport(t)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		addr, err := manet.FromNetAddr(proxy.LocalAddr())
+		addr, err := manet.FromNetAddr(proxy.conn.LocalAddr())
 		require.NoError(t, err)
 		_, webrtcComponent := ma.SplitFunc(ln.Multiaddr(), func(c ma.Component) bool { return c.Protocol().Code == ma.P_WEBRTC_DIRECT })
 		addr = addr.Encapsulate(webrtcComponent)
@@ -936,7 +980,7 @@ func TestConnectionTimeoutOnListener(t *testing.T) {
 	_, err = str.Write([]byte("test"))
 	require.NoError(t, err)
 	// start dropping all packets
-	drop.Store(true)
+	proxy.drop.Store(true)
 	start := time.Now()
 	for {
 		if _, err := str.Write([]byte("test")); err != nil {
