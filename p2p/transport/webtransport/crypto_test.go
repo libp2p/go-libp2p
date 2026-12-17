@@ -200,7 +200,7 @@ func TestCertHashCheckedWithSessionCache(t *testing.T) {
 	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{cert.Raw}, PrivateKey: key}},
 		NextProtos:   []string{http3.NextProtoH3},
-	}, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
+	}, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, RequireStreamCreditRelease: true})
 	require.NoError(t, err)
 	defer ln.Close()
 	go func() {
