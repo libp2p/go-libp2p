@@ -37,6 +37,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
+	"github.com/quic-go/webtransport-go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -450,6 +451,14 @@ func TestConnectionGaterInterceptSecured(t *testing.T) {
 		defer close(done)
 		_, err = conn.AcceptStream()
 		require.Error(t, err)
+		// The server closes the session and then the connection with the gating
+		// error code. The client sees whichever arrives first.
+		var sessErr *webtransport.SessionError
+		if errors.As(err, &sessErr) {
+			require.EqualValues(t, 0x47415445, sessErr.ErrorCode)
+		} else {
+			require.ErrorContains(t, err, "0x47415445")
+		}
 	}()
 	select {
 	case <-done:
