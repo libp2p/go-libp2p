@@ -164,6 +164,23 @@ func TestCertificateVerification(t *testing.T) {
 	}
 }
 
+// An RSA key is rejected whichever way the certificate is signed.
+func TestCertificateVerificationRejectsRSAPSS(t *testing.T) {
+	now := time.Now()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	templ := &x509.Certificate{
+		SerialNumber:       big.NewInt(1),
+		NotBefore:          now,
+		NotAfter:           now.Add(14 * 24 * time.Hour),
+		SignatureAlgorithm: x509.SHA256WithRSAPSS,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, templ, templ, rsaKey.Public(), rsaKey)
+	require.NoError(t, err)
+	err = verifyRawCerts([][]byte{der}, []multihash.DecodedMultihash{sha256Multihash(t, der)})
+	require.ErrorContains(t, err, "cert uses RSA")
+}
+
 func TestDeterministicCertHashes(t *testing.T) {
 	// Run this test 1000 times since we want to make sure the signatures are deterministic
 	runs := 1000
