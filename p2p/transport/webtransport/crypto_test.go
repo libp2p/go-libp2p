@@ -73,12 +73,11 @@ func TestCertificateVerification(t *testing.T) {
 		require.NoError(t, verifyRawCerts([][]byte{validCert.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, validCert.Raw)}))
 	})
 
-	t.Run("accepting the leaf when extra certificates are appended", func(t *testing.T) {
+	t.Run("rejecting extra certificates after a pinned leaf", func(t *testing.T) {
 		leaf := generateCertWithKey(t, ecdsaKey, now, now.Add(14*24*time.Hour))
-		// An RSA cert is appended. If the check looked at anything other than the
-		// leaf it would reject this; pinning the leaf must still succeed.
-		appended := generateCertWithKey(t, rsaKey, now, now.Add(14*24*time.Hour))
-		require.NoError(t, verifyRawCerts([][]byte{leaf.Raw, appended.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, leaf.Raw)}))
+		appended := generateCertWithKey(t, ecdsaKey, now, now.Add(14*24*time.Hour))
+		err := verifyRawCerts([][]byte{leaf.Raw, appended.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, leaf.Raw)})
+		require.ErrorContains(t, err, "expected exactly one certificate, got 2")
 	})
 
 	for _, tc := range [...]struct {

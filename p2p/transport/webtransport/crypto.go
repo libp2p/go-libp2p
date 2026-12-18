@@ -130,6 +130,11 @@ func verifyRawCerts(rawCerts [][]byte, certHashes []multihash.DecodedMultihash) 
 		}
 		return ErrCertHashMismatch{Expected: hash[:], Actual: digests}
 	}
+	// The handshake doesn't authenticate certificates after the leaf, and
+	// go-libp2p's listener sends exactly one.
+	if len(rawCerts) != 1 {
+		return fmt.Errorf("expected exactly one certificate, got %d", len(rawCerts))
+	}
 
 	cert, err := x509.ParseCertificate(leaf)
 	if err != nil {
