@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -50,8 +51,8 @@ func WithClock(cl clock.Clock) Option {
 
 // WithTLSClientConfig sets a custom tls.Config used for dialing.
 // This option is most useful for setting a custom tls.Config.RootCAs certificate pool.
-// When dialing a multiaddr that contains a /certhash component, this library will set InsecureSkipVerify and
-// overwrite the VerifyPeerCertificate callback.
+// When dialing a multiaddr that contains a /certhash component, this library will set InsecureSkipVerify,
+// overwrite the VerifyPeerCertificate callback and ignore the ClientSessionCache.
 func WithTLSClientConfig(c *tls.Config) Option {
 	return func(t *transport) error {
 		t.tlsClientConf = c
@@ -204,15 +205,12 @@ func (t *transport) dial(ctx context.Context, addr ma.Multiaddr, url, sni string
 		// This is not insecure. We verify the certificate ourselves.
 		// See https://www.w3.org/TR/webtransport/#certificate-hashes.
 		tlsConf.InsecureSkipVerify = true
-		// VerifyConnection, unlike VerifyPeerCertificate, also runs when a TLS
-		// session is resumed.
-		tlsConf.VerifyConnection = func(cs tls.ConnectionState) error {
-			rawCerts := make([][]byte, 0, len(cs.PeerCertificates))
-			for _, c := range cs.PeerCertificates {
-				rawCerts = append(rawCerts, c.Raw)
-			}
+		tlsConf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyRawCerts(rawCerts, certHashes)
 		}
+		// A resumed TLS session doesn't call VerifyPeerCertificate, so it
+		// would skip the certhash check.
+		tlsConf.ClientSessionCache = nil
 	}
 	ctx = quicreuse.WithAssociation(ctx, t)
 	conn, err := t.connManager.DialQUIC(ctx, addr, tlsConf, t.allowWindowIncrease)

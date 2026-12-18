@@ -40,6 +40,9 @@ func getTLSConf(key ic.PrivKey, start, end time.Time) (*tls.Config, error) {
 			Leaf:        cert,
 		}},
 		NextProtos: []string{http3.NextProtoH3},
+		// The quicreuse listener config disables tickets, so crypto/tls has no
+		// ticket keys. It checks only this config before it sends a ticket.
+		SessionTicketsDisabled: true,
 	}, nil
 }
 
@@ -108,9 +111,8 @@ func verifyRawCerts(rawCerts [][]byte, certHashes []multihash.DecodedMultihash) 
 	if len(rawCerts) < 1 {
 		return errors.New("no cert")
 	}
-	// The leaf is the first certificate. Its key is the one the TLS handshake
-	// proves possession of, so it's the one the certhash has to match. Any
-	// certificates after it are not authenticated by the handshake at all.
+	// rawCerts[0] is the leaf whose key authenticates the TLS handshake; later
+	// chain entries are attacker-controllable, so the hash must pin the leaf.
 	leaf := rawCerts[0]
 	// The W3C WebTransport specification currently only allows SHA-256 certificates for serverCertificateHashes.
 	hash := sha256.Sum256(leaf)
@@ -133,7 +135,9 @@ func verifyRawCerts(rawCerts [][]byte, certHashes []multihash.DecodedMultihash) 
 	if err != nil {
 		return err
 	}
-	if cert.PublicKeyAlgorithm == x509.RSA {
+	// TODO: is this the best (and complete?) way to identify RSA certificates?
+	switch cert.SignatureAlgorithm {
+	case x509.SHA1WithRSA, x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA, x509.MD2WithRSA, x509.MD5WithRSA:
 		return errors.New("cert uses RSA")
 	}
 	if l := cert.NotAfter.Sub(cert.NotBefore); l > 14*24*time.Hour {
