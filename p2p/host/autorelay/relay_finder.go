@@ -391,6 +391,15 @@ func (rf *relayFinder) findNodes(ctx context.Context, peerSourceRateLimiter <-ch
 			select {
 			case <-peerSourceRateLimiter:
 				peerChan = rf.peerSource(ctx, rf.conf.maxCandidates)
+				if peerChan == nil {
+					// Treat a nil return as "no peers available right now": use an
+					// empty, closed channel so the loop drains immediately and
+					// retries on the next rate-limited tick instead of blocking
+					// forever on a nil channel.
+					closedChan := make(chan peer.AddrInfo)
+					close(closedChan)
+					peerChan = closedChan
+				}
 				select {
 				case rf.triggerRunScheduledWork <- struct{}{}:
 				default:
