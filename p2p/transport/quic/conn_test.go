@@ -174,6 +174,84 @@ func testResourceManagerSuccess(t *testing.T, tc *connTestCase) {
 	serverConn.Close()
 }
 
+func TestResourceManagerInitialWindow(t *testing.T) {
+	const window = 1 << 20
+	serverID, serverKey := createPeer(t)
+	clientID, clientKey := createPeer(t)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	serverRcmgr := mocknetwork.NewMockResourceManager(ctrl)
+	serverCM := newConnManager(t, quicreuse.InitialReceiveWindows(128<<10, window), quicreuse.AccountInitialConnectionWindow(serverRcmgr))
+	serverTransport, err := NewTransport(serverKey, serverCM, nil, nil, serverRcmgr)
+	require.NoError(t, err)
+	defer serverTransport.(io.Closer).Close()
+	ln, err := serverTransport.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+	require.NoError(t, err)
+	defer ln.Close()
+
+	clientRcmgr := mocknetwork.NewMockResourceManager(ctrl)
+	clientCM := newConnManager(t, quicreuse.InitialReceiveWindows(128<<10, window), quicreuse.AccountInitialConnectionWindow(clientRcmgr))
+	clientTransport, err := NewTransport(clientKey, clientCM, nil, nil, clientRcmgr)
+	require.NoError(t, err)
+	defer clientTransport.(io.Closer).Close()
+
+	// Inbound: the window is reserved in the scope the accepted connection keeps (before the
+	// handshake: see TestInboundWindowScope in quicreuse).
+	serverConnScope := mocknetwork.NewMockConnManagementScope(ctrl)
+	serverRcmgr.EXPECT().OpenConnection(network.DirInbound, false, gomock.Any()).Return(serverConnScope, nil)
+	serverConnScope.EXPECT().ReserveMemory(window, network.ReservationPriorityAlways)
+	serverConnScope.EXPECT().SetPeer(clientID)
+	connChan := make(chan tpt.CapableConn)
+	go func() {
+		serverConn, err := ln.Accept()
+		require.NoError(t, err)
+		connChan <- serverConn
+	}()
+
+	// Outbound: the window is reserved once the peer is known, before dialing.
+	connScope := mocknetwork.NewMockConnManagementScope(ctrl)
+	gomock.InOrder(
+		clientRcmgr.EXPECT().OpenConnection(network.DirOutbound, false, ln.Multiaddr()).Return(connScope, nil),
+		connScope.EXPECT().SetPeer(serverID),
+		connScope.EXPECT().ReserveMemory(window, network.ReservationPriorityAlways),
+	)
+	conn, err := clientTransport.Dial(context.Background(), ln.Multiaddr(), serverID)
+	require.NoError(t, err)
+	serverConn := <-connChan
+	connScope.EXPECT().Done().MinTimes(1)
+	conn.Close()
+	serverConnScope.EXPECT().Done().MinTimes(1)
+	serverConn.Close()
+}
+
+func TestResourceManagerInitialWindowDialDenied(t *testing.T) {
+	_, clientKey := createPeer(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	rcmgr := mocknetwork.NewMockResourceManager(ctrl)
+	cm := newConnManager(t, quicreuse.AccountInitialConnectionWindow(rcmgr))
+	clientTransport, err := NewTransport(clientKey, cm, nil, nil, rcmgr)
+	require.NoError(t, err)
+	defer clientTransport.(io.Closer).Close()
+
+	connScope := mocknetwork.NewMockConnManagementScope(ctrl)
+	target := ma.StringCast("/ip4/127.0.0.1/udp/1234/quic-v1")
+	p := peer.ID("server")
+	rerr := errors.New("no memory")
+	gomock.InOrder(
+		rcmgr.EXPECT().OpenConnection(network.DirOutbound, false, target).Return(connScope, nil),
+		connScope.EXPECT().SetPeer(p),
+		connScope.EXPECT().ReserveMemory(cm.InitialConnectionWindowReservation(), network.ReservationPriorityAlways).Return(rerr),
+		connScope.EXPECT().Done(),
+	)
+
+	_, err = clientTransport.Dial(context.Background(), target, p)
+	require.ErrorIs(t, err, rerr)
+}
+
 func TestResourceManagerDialDenied(t *testing.T) {
 	for _, tc := range connTestCases {
 		t.Run(tc.Name, func(t *testing.T) {
