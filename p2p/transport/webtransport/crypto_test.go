@@ -73,12 +73,11 @@ func TestCertificateVerification(t *testing.T) {
 		require.NoError(t, verifyRawCerts([][]byte{validCert.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, validCert.Raw)}))
 	})
 
-	t.Run("accepting the leaf when extra certificates are appended", func(t *testing.T) {
+	t.Run("rejecting extra certificates after a pinned leaf", func(t *testing.T) {
 		leaf := generateCertWithKey(t, ecdsaKey, now, now.Add(14*24*time.Hour))
-		// An RSA cert is appended. If the check looked at anything other than the
-		// leaf it would reject this; pinning the leaf must still succeed.
-		appended := generateCertWithKey(t, rsaKey, now, now.Add(14*24*time.Hour))
-		require.NoError(t, verifyRawCerts([][]byte{leaf.Raw, appended.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, leaf.Raw)}))
+		appended := generateCertWithKey(t, ecdsaKey, now, now.Add(14*24*time.Hour))
+		err := verifyRawCerts([][]byte{leaf.Raw, appended.Raw}, []multihash.DecodedMultihash{sha256Multihash(t, leaf.Raw)})
+		require.ErrorContains(t, err, "expected exactly one certificate, got 2")
 	})
 
 	for _, tc := range [...]struct {
@@ -162,6 +161,23 @@ func TestCertificateVerification(t *testing.T) {
 			require.Contains(t, err.Error(), tc.errStr)
 		})
 	}
+}
+
+// An RSA key is rejected whichever way the certificate is signed.
+func TestCertificateVerificationRejectsRSAPSS(t *testing.T) {
+	now := time.Now()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	templ := &x509.Certificate{
+		SerialNumber:       big.NewInt(1),
+		NotBefore:          now,
+		NotAfter:           now.Add(14 * 24 * time.Hour),
+		SignatureAlgorithm: x509.SHA256WithRSAPSS,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, templ, templ, rsaKey.Public(), rsaKey)
+	require.NoError(t, err)
+	err = verifyRawCerts([][]byte{der}, []multihash.DecodedMultihash{sha256Multihash(t, der)})
+	require.ErrorContains(t, err, "cert uses RSA")
 }
 
 func TestDeterministicCertHashes(t *testing.T) {
