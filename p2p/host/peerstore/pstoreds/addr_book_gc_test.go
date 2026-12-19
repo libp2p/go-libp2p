@@ -2,6 +2,7 @@ package pstoreds
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/peerstore/test"
 
 	mockClock "github.com/benbjohnson/clock"
+	ds "github.com/ipfs/go-datastore"
 	"github.com/ipfs/go-datastore/query"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/stretchr/testify/require"
@@ -261,4 +263,32 @@ func BenchmarkLookaheadCycle(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ab.(*dsAddrBook).gc.populateLookahead()
 	}
+}
+
+type failingBatchDS struct {
+	ds.Batching
+	err error
+}
+
+func (f *failingBatchDS) Batch(context.Context) (ds.Batch, error) {
+	return nil, f.err
+}
+
+func TestGCPurgeBatchErrorDoesNotPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := &failingBatchDS{
+		Batching: ds.NewMapDatastore(),
+		err:      errors.New("batch failed"),
+	}
+	opts := DefaultOpts()
+	opts.GCInitialDelay = 90 * time.Hour
+
+	ab, err := NewAddrBook(ctx, store, opts)
+	require.NoError(t, err)
+	defer ab.Close()
+
+	require.NotPanics(t, ab.gc.purgeLookahead)
+	require.NotPanics(t, ab.gc.purgeStore)
 }
