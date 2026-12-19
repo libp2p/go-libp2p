@@ -988,10 +988,11 @@ func TestConnectionTimeoutOnListener(t *testing.T) {
 				break
 			}
 			// If we write when a connection timeout happens, sctp provides
-			// a "stream closed" error. This occurs concurrently with the
+			// a "stream closed" error, or a "non-established state" error once
+			// the association is closed. This occurs concurrently with the
 			// callback we receive for connection timeout.
 			// Test once more after sleep that we provide the correct error.
-			if strings.Contains(err.Error(), "stream closed") {
+			if strings.Contains(err.Error(), "stream closed") || strings.Contains(err.Error(), "non-established state") {
 				time.Sleep(50 * time.Millisecond)
 				_, err = str.Write([]byte("test"))
 				require.True(t, os.IsTimeout(err), "invalid error type: %v", err)
