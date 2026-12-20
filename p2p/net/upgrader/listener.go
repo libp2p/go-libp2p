@@ -3,6 +3,7 @@ package upgrader
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -151,6 +152,17 @@ func (l *listener) Accept() (transport.CapableConn, error) {
 		if !c.IsClosed() {
 			return c, nil
 		}
+		if log.Enabled(context.Background(), slog.LevelDebug) {
+			log.Debug("dropping connection that was closed before it was accepted",
+				"remote_peer", c.RemotePeer(),
+				"local_multiaddr", c.LocalMultiaddr(),
+				"remote_multiaddr", c.RemoteMultiaddr())
+		}
+		// Nothing else owns this conn now, so close it to release its
+		// resource scope. Do it in the background: Close can wait for a
+		// close already in flight (up to 5s with TLS), and the swarm calls
+		// Accept from a single loop.
+		go c.Close()
 	}
 	if strings.Contains(l.err.Error(), "use of closed network connection") {
 		return nil, transport.ErrListenerClosed
