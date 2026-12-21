@@ -51,8 +51,8 @@ func WithClock(cl clock.Clock) Option {
 
 // WithTLSClientConfig sets a custom tls.Config used for dialing.
 // This option is most useful for setting a custom tls.Config.RootCAs certificate pool.
-// When dialing a multiaddr that contains a /certhash component, this library will set InsecureSkipVerify and
-// overwrite the VerifyPeerCertificate callback.
+// When dialing a multiaddr that contains a /certhash component, this library will set InsecureSkipVerify,
+// overwrite the VerifyPeerCertificate callback and ignore the ClientSessionCache.
 func WithTLSClientConfig(c *tls.Config) Option {
 	return func(t *transport) error {
 		t.tlsClientConf = c
@@ -208,19 +208,22 @@ func (t *transport) dial(ctx context.Context, addr ma.Multiaddr, url, sni string
 		tlsConf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyRawCerts(rawCerts, certHashes)
 		}
+		// A resumed TLS session doesn't call VerifyPeerCertificate, so it
+		// would skip the certhash check.
+		tlsConf.ClientSessionCache = nil
 	}
 	ctx = quicreuse.WithAssociation(ctx, t)
 	conn, err := t.connManager.DialQUIC(ctx, addr, tlsConf, t.allowWindowIncrease)
 	if err != nil {
 		return nil, nil, err
 	}
-	dialer := webtransport.Dialer{
-		DialAddr: func(_ context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
-			return conn, nil
-		},
-		QUICConfig: t.connManager.ClientConfig().Clone(),
+	wtr := &webtransport.Transport{}
+	clientConn, err := wtr.NewClientConn(conn)
+	if err != nil {
+		conn.CloseWithError(1, "")
+		return nil, nil, err
 	}
-	rsp, sess, err := dialer.Dial(ctx, url, nil)
+	rsp, sess, err := clientConn.Dial(ctx, url, nil)
 	if err != nil {
 		conn.CloseWithError(1, "")
 		return nil, nil, err

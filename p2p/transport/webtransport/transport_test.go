@@ -15,6 +15,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/quick"
@@ -30,13 +31,14 @@ import (
 	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 
 	"github.com/benbjohnson/clock"
+	"github.com/marcopolo/simnet"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/multiformats/go-multibase"
 	"github.com/multiformats/go-multihash"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
+	"github.com/quic-go/webtransport-go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -450,6 +452,14 @@ func TestConnectionGaterInterceptSecured(t *testing.T) {
 		defer close(done)
 		_, err = conn.AcceptStream()
 		require.Error(t, err)
+		// The server closes the session and then the connection with the gating
+		// error code. The client sees whichever arrives first.
+		var sessErr *webtransport.SessionError
+		if errors.As(err, &sessErr) {
+			require.EqualValues(t, 0x47415445, sessErr.ErrorCode)
+		} else {
+			require.ErrorContains(t, err, "0x47415445")
+		}
 	}()
 	select {
 	case <-done:
@@ -541,12 +551,18 @@ func (s *reportingScope) ReserveMemory(size int, _ uint8) error {
 	return nil
 }
 
-func newUDPConnLocalhost(t testing.TB) *net.UDPConn {
-	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	require.NoError(t, err)
-	t.Cleanup(func() { conn.Close() })
-	return conn
+func simnetListenUDP(router simnet.Router) quicreuse.Option {
+	var nextPort atomic.Uint32
+	return quicreuse.OverrideListenUDP(func(_ string, laddr *net.UDPAddr) (net.PacketConn, error) {
+		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: laddr.Port}
+		if addr.Port == 0 {
+			addr.Port = 10000 + int(nextPort.Add(1))
+		}
+		c := simnet.NewBlockingSimConn(addr)
+		c.SetUpPacketReceiver(router)
+		router.AddNode(addr, c)
+		return c, nil
+	})
 }
 
 func TestFlowControlWindowIncrease(t *testing.T) {
@@ -562,10 +578,20 @@ func TestFlowControlWindowIncrease(t *testing.T) {
 		timeout = 15 * time.Second
 	}
 
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	router := &simnet.VariableLatencyRouter{
+		LatencyFunc: simnet.StaticLatency(rtt / 2),
+		CloseSignal: make(chan struct{}),
+	}
+	router.Start(&wg)
+	defer close(router.CloseSignal)
+	listenUDP := simnetListenUDP(router)
+
 	serverID, serverKey := newIdentity(t)
 	serverWindowIncreases := make(chan int, 100)
 	serverRcmgr := &reportingRcmgr{report: serverWindowIncreases}
-	tr, err := libp2pwebtransport.New(serverKey, nil, newConnManager(t), nil, serverRcmgr)
+	tr, err := libp2pwebtransport.New(serverKey, nil, newConnManager(t, listenUDP), nil, serverRcmgr)
 	require.NoError(t, err)
 	defer tr.(io.Closer).Close()
 	ln, err := tr.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1/webtransport"))
@@ -582,31 +608,14 @@ func TestFlowControlWindowIncrease(t *testing.T) {
 		str.CloseWrite()
 	}()
 
-	proxy := quicproxy.Proxy{
-		Conn:        newUDPConnLocalhost(t),
-		ServerAddr:  ln.Addr().(*net.UDPAddr),
-		DelayPacket: func(quicproxy.Direction, net.Addr, net.Addr, []byte) time.Duration { return rtt / 2 },
-	}
-	require.NoError(t, proxy.Start())
-	defer proxy.Close()
-
 	_, clientKey := newIdentity(t)
 	clientWindowIncreases := make(chan int, 100)
 	clientRcmgr := &reportingRcmgr{report: clientWindowIncreases}
-	tr2, err := libp2pwebtransport.New(clientKey, nil, newConnManager(t), nil, clientRcmgr)
+	tr2, err := libp2pwebtransport.New(clientKey, nil, newConnManager(t, listenUDP), nil, clientRcmgr)
 	require.NoError(t, err)
 	defer tr2.(io.Closer).Close()
 
-	var addr ma.Multiaddr
-	for _, comp := range ln.Multiaddr() {
-		if _, err := comp.ValueForProtocol(ma.P_UDP); err == nil {
-			addr = addr.Encapsulate(ma.StringCast(fmt.Sprintf("/udp/%d", proxy.LocalAddr().(*net.UDPAddr).Port)))
-			continue
-		}
-		addr = append(addr, comp)
-	}
-
-	conn, err := tr2.Dial(context.Background(), addr, serverID)
+	conn, err := tr2.Dial(context.Background(), ln.Multiaddr(), serverID)
 	require.NoError(t, err)
 	str, err := conn.OpenStream(context.Background())
 	require.NoError(t, err)
