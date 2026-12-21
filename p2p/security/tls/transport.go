@@ -89,7 +89,8 @@ func (t *Transport) SecureInbound(ctx context.Context, insecure net.Conn, p peer
 		return config, nil
 	}
 	config.NextProtos = append(muxers, config.NextProtos...)
-	cs, err := t.handshake(ctx, tls.Server(insecure, config), keyCh)
+	raw := &recordWriter{Conn: insecure}
+	cs, err := t.handshake(ctx, tls.Server(raw, config), raw, keyCh)
 	if err != nil {
 		addr, maErr := manet.FromNetAddr(insecure.RemoteAddr())
 		if maErr == nil {
@@ -115,14 +116,15 @@ func (t *Transport) SecureOutbound(ctx context.Context, insecure net.Conn, p pee
 	}
 	// Prepend the preferred muxers list to TLS config.
 	config.NextProtos = append(muxers, config.NextProtos...)
-	cs, err := t.handshake(ctx, tls.Client(insecure, config), keyCh)
+	raw := &recordWriter{Conn: insecure}
+	cs, err := t.handshake(ctx, tls.Client(raw, config), raw, keyCh)
 	if err != nil {
 		insecure.Close()
 	}
 	return cs, err
 }
 
-func (t *Transport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh <-chan ci.PubKey) (_sconn sec.SecureConn, err error) {
+func (t *Transport) handshake(ctx context.Context, tlsConn *tls.Conn, raw *recordWriter, keyCh <-chan ci.PubKey) (_sconn sec.SecureConn, err error) {
 	defer func() {
 		if rerr := recover(); rerr != nil {
 			fmt.Fprintf(os.Stderr, "panic in TLS handshake: %s\n%s\n", rerr, debug.Stack())
@@ -146,10 +148,10 @@ func (t *Transport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh <-ch
 		return nil, errors.New("go-libp2p tls BUG: expected remote pub key to be set")
 	}
 
-	return t.setupConn(tlsConn, remotePubKey)
+	return t.setupConn(tlsConn, raw, remotePubKey)
 }
 
-func (t *Transport) setupConn(tlsConn *tls.Conn, remotePubKey ci.PubKey) (sec.SecureConn, error) {
+func (t *Transport) setupConn(tlsConn *tls.Conn, raw *recordWriter, remotePubKey ci.PubKey) (sec.SecureConn, error) {
 	remotePeerID, err := peer.IDFromPublicKey(remotePubKey)
 	if err != nil {
 		return nil, err
@@ -167,6 +169,7 @@ func (t *Transport) setupConn(tlsConn *tls.Conn, remotePubKey ci.PubKey) (sec.Se
 
 	return &conn{
 		Conn:         tlsConn,
+		raw:          raw,
 		localPeer:    t.localPeer,
 		remotePeer:   remotePeerID,
 		remotePubKey: remotePubKey,
