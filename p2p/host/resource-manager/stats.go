@@ -54,6 +54,10 @@ var (
 		Name:      "streams",
 		Help:      "Number of Streams",
 	}, []string{"dir", "scope", "protocol"})
+	streamsInboundSystem     = streams.WithLabelValues("inbound", "system", "")
+	streamsInboundTransient  = streams.WithLabelValues("inbound", "transient", "")
+	streamsOutboundSystem    = streams.WithLabelValues("outbound", "system", "")
+	streamsOutboundTransient = streams.WithLabelValues("outbound", "transient", "")
 
 	peerStreams = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: metricNamespace,
@@ -262,10 +266,10 @@ func (r StatsTraceReporter) consumeEventWithLabelSlice(evt TraceEvt, tags *[]str
 			}
 		} else {
 			if evt.DeltaOut != 0 {
-				if IsSystemScope(evt.Name) || IsTransientScope(evt.Name) {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "outbound", evt.Name, "")
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsOut))
+				if IsSystemScope(evt.Name) {
+					streamsOutboundSystem.Set(float64(evt.StreamsOut))
+				} else if IsTransientScope(evt.Name) {
+					streamsOutboundTransient.Set(float64(evt.StreamsOut))
 				} else if proto := ParseProtocolScopeName(evt.Name); proto != "" {
 					*tags = (*tags)[:0]
 					*tags = append(*tags, "outbound", "protocol", proto)
@@ -279,10 +283,10 @@ func (r StatsTraceReporter) consumeEventWithLabelSlice(evt TraceEvt, tags *[]str
 			}
 
 			if evt.DeltaIn != 0 {
-				if IsSystemScope(evt.Name) || IsTransientScope(evt.Name) {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "inbound", evt.Name, "")
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsIn))
+				if IsSystemScope(evt.Name) {
+					streamsInboundSystem.Set(float64(evt.StreamsIn))
+				} else if IsTransientScope(evt.Name) {
+					streamsInboundTransient.Set(float64(evt.StreamsIn))
 				} else if proto := ParseProtocolScopeName(evt.Name); proto != "" {
 					*tags = (*tags)[:0]
 					*tags = append(*tags, "inbound", "protocol", proto)
