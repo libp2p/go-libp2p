@@ -143,6 +143,7 @@ func (gc *dsAddrBookGc) purgeLookahead() {
 	batch, err := newCyclicBatch(gc.ab.ds, defaultOpsPerCyclicBatch)
 	if err != nil {
 		log.Warn("failed while creating batch to purge GC entries", "err", err)
+		return
 	}
 
 	// This function drops an unparseable GC entry; this is for safety. It is an escape hatch in case
@@ -265,6 +266,7 @@ func (gc *dsAddrBookGc) purgeStore() {
 	batch, err := newCyclicBatch(gc.ab.ds, defaultOpsPerCyclicBatch)
 	if err != nil {
 		log.Warn("failed while creating batch to purge GC entries", "err", err)
+		return
 	}
 
 	results, err := gc.ab.ds.Query(context.TODO(), purgeStoreQuery)
