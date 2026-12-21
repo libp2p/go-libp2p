@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -532,7 +533,7 @@ func newServiceScope(service string, limit Limit, rcmgr *resourceManager) *servi
 	return &serviceScope{
 		resourceScope: newResourceScope(limit,
 			[]*resourceScope{rcmgr.system.resourceScope},
-			fmt.Sprintf("service:%s", service), rcmgr.trace, rcmgr.metrics),
+			"service:"+service, rcmgr.trace, rcmgr.metrics),
 		service: service,
 		rcmgr:   rcmgr,
 	}
@@ -542,7 +543,7 @@ func newProtocolScope(proto protocol.ID, limit Limit, rcmgr *resourceManager) *p
 	return &protocolScope{
 		resourceScope: newResourceScope(limit,
 			[]*resourceScope{rcmgr.system.resourceScope},
-			fmt.Sprintf("protocol:%s", proto), rcmgr.trace, rcmgr.metrics),
+			"protocol:"+string(proto), rcmgr.trace, rcmgr.metrics),
 		proto: proto,
 		rcmgr: rcmgr,
 	}
@@ -604,7 +605,7 @@ func IsTransientScope(name string) bool {
 }
 
 func streamScopeName(streamId int64) string {
-	return fmt.Sprintf("stream-%d", streamId)
+	return "stream-" + strconv.FormatInt(streamId, 10)
 }
 
 func IsStreamScope(name string) bool {
@@ -612,7 +613,7 @@ func IsStreamScope(name string) bool {
 }
 
 func connScopeName(streamId int64) string {
-	return fmt.Sprintf("conn-%d", streamId)
+	return "conn-" + strconv.FormatInt(streamId, 10)
 }
 
 func IsConnScope(name string) bool {
@@ -620,7 +621,7 @@ func IsConnScope(name string) bool {
 }
 
 func peerScopeName(p peer.ID) string {
-	return fmt.Sprintf("peer:%s", p)
+	return "peer:" + p.String()
 }
 
 // PeerStrInScopeName returns "" if name is not a peerScopeName. Returns a string to avoid allocating a peer ID object
@@ -676,7 +677,7 @@ func (s *serviceScope) getPeerScope(p peer.ID) *resourceScope {
 		s.peers = make(map[peer.ID]*resourceScope)
 	}
 
-	ps = newResourceScope(l, nil, fmt.Sprintf("%s.peer:%s", s.name, p), s.rcmgr.trace, s.rcmgr.metrics)
+	ps = newResourceScope(l, nil, s.name+".peer:"+p.String(), s.rcmgr.trace, s.rcmgr.metrics)
 	s.peers[p] = ps
 
 	ps.IncRef()
@@ -703,7 +704,7 @@ func (s *protocolScope) getPeerScope(p peer.ID) *resourceScope {
 		s.peers = make(map[peer.ID]*resourceScope)
 	}
 
-	ps = newResourceScope(l, nil, fmt.Sprintf("%s.peer:%s", s.name, p), s.rcmgr.trace, s.rcmgr.metrics)
+	ps = newResourceScope(l, nil, s.name+".peer:"+p.String(), s.rcmgr.trace, s.rcmgr.metrics)
 	s.peers[p] = ps
 
 	ps.IncRef()
