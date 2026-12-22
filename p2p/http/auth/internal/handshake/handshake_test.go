@@ -16,6 +16,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,6 +93,177 @@ func TestHandshake(t *testing.T) {
 			require.Equal(t, expectedServerPeerID, serverPeerID)
 		})
 	}
+}
+
+func TestClientRejectsUnexpectedServerID(t *testing.T) {
+	const hostname = "example.com"
+	serverPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	serverID, err := peer.IDFromPrivateKey(serverPriv)
+	require.NoError(t, err)
+	_, otherPub, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	otherID, err := peer.IDFromPublicKey(otherPub)
+	require.NoError(t, err)
+
+	for _, flow := range []string{"server initiated", "client initiated", "client initiated refused by server"} {
+		for _, expected := range []peer.ID{serverID, otherID} {
+			t.Run(fmt.Sprintf("%s/expected=%t", flow, expected == serverID), func(t *testing.T) {
+				clientPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+				require.NoError(t, err)
+				server := PeerIDAuthHandshakeServer{
+					Hostname: hostname,
+					PrivKey:  serverPriv,
+					TokenTTL: time.Hour,
+					Hmac:     hmac.New(sha256.New, make([]byte, 32)),
+				}
+				client := PeerIDAuthHandshakeClient{
+					Hostname:         hostname,
+					PrivKey:          clientPriv,
+					ExpectedServerID: expected,
+				}
+
+				headers := make(http.Header)
+				if flow == "server initiated" {
+					require.NoError(t, server.ParseHeaderVal(nil))
+				} else {
+					// The client sends its challenge before it knows the server's key.
+					client.SetInitiateChallenge()
+					require.NoError(t, client.Run())
+					client.AddHeader(headers)
+					server.Reset()
+					if flow == "client initiated" {
+						require.NoError(t, server.ParseHeaderVal([]byte(headers.Get("Authorization"))))
+					} else {
+						// The server ignores the client's challenge and sends its own.
+						require.NoError(t, server.ParseHeaderVal(nil))
+					}
+					clear(headers)
+				}
+				require.NoError(t, server.Run())
+				server.SetHeader(headers)
+
+				// Callers ignore ParseHeader's error, so Run must reject a mismatch.
+				_ = client.ParseHeader(headers)
+				clear(headers)
+				err = client.Run()
+				if expected != serverID {
+					var mismatch sec.ErrPeerIDMismatch
+					require.ErrorAs(t, err, &mismatch)
+					require.Equal(t, sec.ErrPeerIDMismatch{Expected: otherID, Actual: serverID}, mismatch)
+					require.False(t, client.ServerAuthenticated())
+					require.False(t, client.HandshakeDone())
+					_, err = client.PeerID()
+					require.Error(t, err)
+					// Retrying doesn't get past the check.
+					require.ErrorAs(t, client.Run(), &mismatch)
+					require.False(t, client.ServerAuthenticated())
+					return
+				}
+				require.NoError(t, err)
+
+				for !client.HandshakeDone() {
+					client.AddHeader(headers)
+					server.Reset()
+					require.NoError(t, server.ParseHeaderVal([]byte(headers.Get("Authorization"))))
+					clear(headers)
+					require.NoError(t, server.Run())
+					server.SetHeader(headers)
+					require.NoError(t, client.ParseHeader(headers))
+					clear(headers)
+					require.NoError(t, client.Run())
+				}
+				require.True(t, client.ServerAuthenticated())
+				id, err := client.PeerID()
+				require.NoError(t, err)
+				require.Equal(t, serverID, id)
+			})
+		}
+	}
+}
+
+// FuzzClientRejectsUnexpectedServerID runs the client against a real server with
+// the expected key or another one, optionally replacing one of its replies. The
+// client must never authenticate a server with another key.
+func FuzzClientRejectsUnexpectedServerID(f *testing.F) {
+	newKey := func(seed byte) crypto.PrivKey {
+		priv, _, err := crypto.GenerateEd25519Key(bytes.NewReader(bytes.Repeat([]byte{seed}, 32)))
+		require.NoError(f, err)
+		return priv
+	}
+	expectedPriv, otherPriv, clientPriv := newKey(1), newKey(2), newKey(3)
+	expectedID, err := peer.IDFromPrivateKey(expectedPriv)
+	require.NoError(f, err)
+	expectedPubKey, err := crypto.MarshalPublicKey(expectedPriv.GetPublic())
+	require.NoError(f, err)
+
+	for _, otherServer := range []bool{false, true} {
+		for _, clientInitiated := range []bool{false, true} {
+			f.Add(otherServer, clientInitiated, uint8(0), "")
+		}
+	}
+	// Another server claims the expected public key.
+	f.Add(true, false, uint8(0), fmt.Sprintf(`libp2p-PeerID challenge-client="%s", public-key="%s", opaque="AAAA"`,
+		base64.URLEncoding.EncodeToString(make([]byte, challengeLen)), base64.URLEncoding.EncodeToString(expectedPubKey)))
+	f.Add(true, true, uint8(0), fmt.Sprintf(`libp2p-PeerID public-key="%s", sig="AAAA", opaque="AAAA"`,
+		base64.URLEncoding.EncodeToString(expectedPubKey)))
+
+	f.Fuzz(func(t *testing.T, otherServer, clientInitiated bool, replaceReply uint8, replacement string) {
+		serverPriv := expectedPriv
+		if otherServer {
+			serverPriv = otherPriv
+		}
+		server := PeerIDAuthHandshakeServer{
+			Hostname: "example.com",
+			PrivKey:  serverPriv,
+			TokenTTL: time.Hour,
+			Hmac:     hmac.New(sha256.New, make([]byte, 32)),
+		}
+		client := PeerIDAuthHandshakeClient{
+			Hostname:         "example.com",
+			PrivKey:          clientPriv,
+			ExpectedServerID: expectedID,
+		}
+		checkClient := func() {
+			if client.ServerAuthenticated() {
+				require.False(t, otherServer, "authenticated a server holding another key")
+				id, err := client.PeerID()
+				require.NoError(t, err)
+				require.Equal(t, expectedID, id)
+			}
+		}
+
+		headers := make(http.Header)
+		if clientInitiated {
+			client.SetInitiateChallenge()
+			require.NoError(t, client.Run())
+			client.AddHeader(headers)
+		}
+		for reply := 0; reply < 4 && !client.HandshakeDone(); reply++ {
+			server.Reset()
+			if server.ParseHeaderVal([]byte(headers.Get("Authorization"))) != nil || server.Run() != nil {
+				break
+			}
+			clear(headers)
+			server.SetHeader(headers)
+			if replacement != "" && int(replaceReply%4) == reply {
+				headers.Set("WWW-Authenticate", replacement)
+				headers.Set("Authentication-Info", replacement)
+			}
+			_ = client.ParseHeader(headers)
+			clear(headers)
+			err := client.Run()
+			checkClient()
+			if err != nil {
+				break
+			}
+			client.AddHeader(headers)
+		}
+		checkClient()
+		if !otherServer && replacement == "" {
+			require.True(t, client.HandshakeDone())
+		}
+	})
 }
 
 func TestServerRefusesClientInitiatedHandshake(t *testing.T) {
