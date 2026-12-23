@@ -63,6 +63,9 @@ func init() {
 	// We always run over a security transport that buffers internally
 	// (i.e., uses a block cipher).
 	config.ReadBufSize = 0
+	// Leave room for the encryption overhead of a full frame, so that it fits in
+	// a 64kB buffer: 4 TLS records at 22 bytes each, or one Noise message.
+	config.MaxMessageSize = 64<<10 - 4*22
 	// Effectively disable the incoming streams limit.
 	// This is now dynamically limited by the resource manager.
 	config.MaxIncomingStreams = math.MaxUint32
