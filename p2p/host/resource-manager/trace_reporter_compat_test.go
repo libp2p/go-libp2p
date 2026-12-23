@@ -93,6 +93,9 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 		{"alongside another reporter", func(_ string, rep rcmgr.TraceReporter) []rcmgr.Option {
 			return []rcmgr.Option{rcmgr.WithTraceReporter(&recordingReporter{}), rcmgr.WithTraceReporter(rep)}
 		}},
+		{"after the stats reporter", func(_ string, rep rcmgr.TraceReporter) []rcmgr.Option {
+			return []rcmgr.Option{rcmgr.WithTraceReporter(rcmgr.StatsTraceReporter{}), rcmgr.WithTraceReporter(rep)}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := &recordingReporter{}
