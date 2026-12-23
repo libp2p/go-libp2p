@@ -1,4 +1,5 @@
 // These tests use the package from outside, as a third-party trace reporter does.
+
 package rcmgr_test
 
 import (
@@ -90,7 +91,7 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := &recordingReporter{}
 			m := newManager(t, tc.opts(t.TempDir(), rep)...)
-			// The events emitted while the manager is built must carry it too.
+			// The events emitted while the manager is built must carry them too.
 			assertMetadata(t, tc.name+" (construction)", rep.evts)
 			openStreamScope(t, m)
 			assertMetadata(t, tc.name, rep.evts)
@@ -98,7 +99,7 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 	}
 }
 
-// The trace file must still carry a non-empty Time and a Scope object.
+// The trace file must carry a non-empty Time and a Scope object.
 func TestTraceFileCarriesMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trace.json")
 	m := newManager(t, rcmgr.WithTrace(path))
