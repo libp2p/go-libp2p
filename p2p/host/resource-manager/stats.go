@@ -2,6 +2,7 @@ package rcmgr
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/p2p/metricshelper"
@@ -9,6 +10,26 @@ import (
 )
 
 const metricNamespace = "libp2p_rcmgr"
+
+// protocolGauges remembers the gauge of each protocol, which is much cheaper
+// than looking it up by its labels. It holds as many entries as the GaugeVec.
+type protocolGauges struct {
+	vec    *prometheus.GaugeVec
+	gauges sync.Map // protocol name -> prometheus.Gauge
+}
+
+func newProtocolGauges(vec *prometheus.GaugeVec, labels prometheus.Labels) *protocolGauges {
+	return &protocolGauges{vec: vec.MustCurryWith(labels)}
+}
+
+func (g *protocolGauges) get(proto string) prometheus.Gauge {
+	if gauge, ok := g.gauges.Load(proto); ok {
+		return gauge.(prometheus.Gauge)
+	}
+	gauge := g.vec.WithLabelValues(proto)
+	g.gauges.Store(proto, gauge)
+	return gauge
+}
 
 var (
 
@@ -54,6 +75,12 @@ var (
 		Name:      "streams",
 		Help:      "Number of Streams",
 	}, []string{"dir", "scope", "protocol"})
+	streamsInboundSystem     = streams.WithLabelValues("inbound", "system", "")
+	streamsInboundTransient  = streams.WithLabelValues("inbound", "transient", "")
+	streamsOutboundSystem    = streams.WithLabelValues("outbound", "system", "")
+	streamsOutboundTransient = streams.WithLabelValues("outbound", "transient", "")
+	streamsInboundProtocol   = newProtocolGauges(streams, prometheus.Labels{"dir": "inbound", "scope": "protocol"})
+	streamsOutboundProtocol  = newProtocolGauges(streams, prometheus.Labels{"dir": "outbound", "scope": "protocol"})
 
 	peerStreams = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: metricNamespace,
@@ -79,6 +106,7 @@ var (
 		Name:      "memory",
 		Help:      "Amount of memory reserved as reported to the Resource Manager",
 	}, []string{"scope", "protocol"})
+	memoryProtocol = newProtocolGauges(memoryTotal, prometheus.Labels{"scope": "protocol"})
 
 	// PeerMemory
 	peerMemory = prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -262,14 +290,12 @@ func (r StatsTraceReporter) consumeEventWithLabelSlice(evt TraceEvt, tags *[]str
 			}
 		} else {
 			if evt.DeltaOut != 0 {
-				if IsSystemScope(evt.Name) || IsTransientScope(evt.Name) {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "outbound", evt.Name, "")
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsOut))
+				if IsSystemScope(evt.Name) {
+					streamsOutboundSystem.Set(float64(evt.StreamsOut))
+				} else if IsTransientScope(evt.Name) {
+					streamsOutboundTransient.Set(float64(evt.StreamsOut))
 				} else if proto := ParseProtocolScopeName(evt.Name); proto != "" {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "outbound", "protocol", proto)
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsOut))
+					streamsOutboundProtocol.get(proto).Set(float64(evt.StreamsOut))
 				} else {
 					// Not measuring service scope, connscope, servicepeer and protocolpeer. Lots of data, and
 					// you can use aggregated peer stats + service stats to infer
@@ -279,14 +305,12 @@ func (r StatsTraceReporter) consumeEventWithLabelSlice(evt TraceEvt, tags *[]str
 			}
 
 			if evt.DeltaIn != 0 {
-				if IsSystemScope(evt.Name) || IsTransientScope(evt.Name) {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "inbound", evt.Name, "")
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsIn))
+				if IsSystemScope(evt.Name) {
+					streamsInboundSystem.Set(float64(evt.StreamsIn))
+				} else if IsTransientScope(evt.Name) {
+					streamsInboundTransient.Set(float64(evt.StreamsIn))
 				} else if proto := ParseProtocolScopeName(evt.Name); proto != "" {
-					*tags = (*tags)[:0]
-					*tags = append(*tags, "inbound", "protocol", proto)
-					streams.WithLabelValues(*tags...).Set(float64(evt.StreamsIn))
+					streamsInboundProtocol.get(proto).Set(float64(evt.StreamsIn))
 				} else {
 					// Not measuring service scope, connscope, servicepeer and protocolpeer. Lots of data, and
 					// you can use aggregated peer stats + service stats to infer
@@ -376,9 +400,7 @@ func (r StatsTraceReporter) consumeEventWithLabelSlice(evt TraceEvt, tags *[]str
 				*tags = append(*tags, evt.Name, "")
 				memoryTotal.WithLabelValues(*tags...).Set(float64(evt.Memory))
 			} else if proto := ParseProtocolScopeName(evt.Name); proto != "" {
-				*tags = (*tags)[:0]
-				*tags = append(*tags, "protocol", proto)
-				memoryTotal.WithLabelValues(*tags...).Set(float64(evt.Memory))
+				memoryProtocol.get(proto).Set(float64(evt.Memory))
 			} else {
 				// Not measuring connscope, servicepeer and protocolpeer. Lots of data, and
 				// you can use aggregated peer stats + service stats to infer

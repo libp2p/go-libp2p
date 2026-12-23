@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -68,7 +69,7 @@ func newResourceScopeSpan(owner *resourceScope, id int) *resourceScope {
 	r := &resourceScope{
 		rc:      resources{limit: owner.rc.limit},
 		owner:   owner,
-		name:    fmt.Sprintf("%s.span-%d", owner.name, id),
+		name:    owner.name + ".span-" + strconv.Itoa(id),
 		trace:   owner.trace,
 		metrics: owner.metrics,
 	}
