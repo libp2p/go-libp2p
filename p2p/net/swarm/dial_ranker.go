@@ -235,7 +235,11 @@ func score(a ma.Multiaddr) int {
 	var ip4Weight, udpPort, tcpPort int
 	var hasWebTransport, hasQUIC, hasQUICV1, hasTCP, hasWebRTCDirect bool
 
-	for _, c := range a {
+	// Walk from the end, so that the first UDP and the first TCP component are the
+	// ones left in udpPort and tcpPort. A relay address can carry the destination's
+	// address after /p2p-circuit, with a port of its own.
+	for i := len(a) - 1; i >= 0; i-- {
+		c := a[i]
 		switch c.Protocol().Code {
 		case ma.P_IP4:
 			ip4Weight = 1 << 18
