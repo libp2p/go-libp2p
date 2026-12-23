@@ -1,8 +1,9 @@
 package swarm
 
 import (
+	"cmp"
 	"encoding/binary"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -30,7 +31,7 @@ const (
 
 // NoDelayDialRanker ranks addresses with no delay. This is useful for simultaneous connect requests.
 func NoDelayDialRanker(addrs []ma.Multiaddr) []network.AddrDelay {
-	return getAddrDelay(addrs, 0, 0, 0, 0)
+	return appendAddrDelay(nil, addrs, 0, 0, 0, 0)
 }
 
 // DefaultDialRanker determines the ranking of outgoing connection attempts.
@@ -93,9 +94,9 @@ func DefaultDialRanker(addrs []ma.Multiaddr) []network.AddrDelay {
 	}
 
 	res := make([]network.AddrDelay, 0, totalAddrs)
-	res = append(res, getAddrDelay(pvt, PrivateTCPDelay, PrivateQUICDelay, PrivateOtherDelay, 0)...)
-	res = append(res, getAddrDelay(public, PublicTCPDelay, PublicQUICDelay, PublicOtherDelay, 0)...)
-	res = append(res, getAddrDelay(relay, PublicTCPDelay, PublicQUICDelay, PublicOtherDelay, relayOffset)...)
+	res = appendAddrDelay(res, pvt, PrivateTCPDelay, PrivateQUICDelay, PrivateOtherDelay, 0)
+	res = appendAddrDelay(res, public, PublicTCPDelay, PublicQUICDelay, PublicOtherDelay, 0)
+	res = appendAddrDelay(res, relay, PublicTCPDelay, PublicQUICDelay, PublicOtherDelay, relayOffset)
 	var maxDelay time.Duration
 	if len(res) > 0 {
 		maxDelay = res[len(res)-1].Delay
@@ -108,17 +109,17 @@ func DefaultDialRanker(addrs []ma.Multiaddr) []network.AddrDelay {
 	return res
 }
 
-// getAddrDelay ranks a group of addresses according to the ranking logic explained in
-// documentation for defaultDialRanker.
+// appendAddrDelay ranks a group of addresses according to the ranking logic explained in
+// documentation for defaultDialRanker, and appends the result to res.
 // offset is used to delay all addresses by a fixed duration. This is useful for delaying all relay
 // addresses relative to direct addresses.
-func getAddrDelay(addrs []ma.Multiaddr, tcpDelay time.Duration, quicDelay time.Duration,
+func appendAddrDelay(res []network.AddrDelay, addrs []ma.Multiaddr, tcpDelay time.Duration, quicDelay time.Duration,
 	otherDelay time.Duration, offset time.Duration) []network.AddrDelay {
 	if len(addrs) == 0 {
-		return nil
+		return res
 	}
 
-	sort.Slice(addrs, func(i, j int) bool { return score(addrs[i]) < score(addrs[j]) })
+	slices.SortFunc(addrs, func(a, b ma.Multiaddr) int { return cmp.Compare(score(a), score(b)) })
 
 	// addrs is now sorted by (Transport, IPVersion). Reorder addrs for happy eyeballs dialing.
 	// For QUIC and TCP, if we have both IPv6 and IPv4 addresses, move the
@@ -171,7 +172,7 @@ func getAddrDelay(addrs []ma.Multiaddr, tcpDelay time.Duration, quicDelay time.D
 		}
 	}
 
-	res := make([]network.AddrDelay, 0, len(addrs))
+	res = slices.Grow(res, len(addrs))
 	var tcpFirstDialDelay time.Duration
 	var lastQUICOrTCPDelay time.Duration
 	for i, addr := range addrs {
@@ -227,10 +228,7 @@ func getAddrDelay(addrs []ma.Multiaddr, tcpDelay time.Duration, quicDelay time.D
 // QUICv1 IPv6 > QUICdraft29 IPv6 > QUICv1 IPv4 > QUICdraft29 IPv4 >
 // WebTransport IPv6 > WebTransport IPv4 > TCP IPv6 > TCP IPv4
 //
-// The sort in getAddrDelay calls this O(n*log(n)) times, so it walks the multiaddr
-// once and reads the port straight out of the component bytes. ValueForProtocol
-// would re-scan the address for each protocol we check and allocate a string per
-// port only to parse it straight back into an int.
+// The sort calls this O(n*log(n)) times, so it walks the multiaddr once and does not allocate.
 func score(a ma.Multiaddr) int {
 	var ip4Weight, udpPort, tcpPort int
 	var hasWebTransport, hasQUIC, hasQUICV1, hasTCP, hasWebRTCDirect bool
@@ -259,8 +257,7 @@ func score(a ma.Multiaddr) int {
 		}
 	}
 
-	// The order of these cases matters: a WebTransport address also has a QUIC_V1
-	// component, and every QUIC address also has a UDP component.
+	// The order of these cases matters: a WebTransport address also has a QUIC_V1 component.
 	switch {
 	case hasWebTransport:
 		return ip4Weight + (1 << 19) + udpPort
