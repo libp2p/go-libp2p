@@ -77,9 +77,11 @@ func TestFilterHolePunchAddrs(t *testing.T) {
 	public := ma.StringCast("/ip4/1.2.3.4/tcp/1")
 	got := filterHolePunchAddrs([]ma.Multiaddr{
 		public,
-		ma.StringCast("/ip4/127.0.0.1/tcp/1"),    // loopback
-		ma.StringCast("/ip4/10.0.0.1/tcp/1"),     // private
-		ma.StringCast("/dns4/example.com/tcp/1"), // DNS resolves to a peer-controlled IP
+		ma.StringCast("/ip4/127.0.0.1/tcp/1"),        // loopback
+		ma.StringCast("/ip4/10.0.0.1/tcp/1"),         // private
+		ma.StringCast("/dns4/example.com/tcp/1"),     // DNS resolves to a peer-controlled IP
+		ma.StringCast("/ip4/0.0.0.0/tcp/1"),          // unspecified, the local machine on most systems
+		ma.StringCast("/ip6/::ffff:127.0.0.1/tcp/1"), // IPv4-mapped loopback
 	})
 	if len(got) != 1 || !got[0].Equal(public) {
 		t.Fatalf("expected only the public IP, got %v", got)

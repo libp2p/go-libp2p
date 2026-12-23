@@ -361,6 +361,21 @@ func TestFailuresOnInitiator(t *testing.T) {
 				time.Sleep(5 * time.Second)
 			},
 		},
+		// The public-address gate runs after FilterRemote, so a non-public
+		// address returned by an AddrFilter is dropped and the initiator aborts.
+		"AddrFilter injects a non-public address": {
+			errMsg: "didn't receive any public addresses in CONNECT",
+			rhandler: func(s network.Stream) {
+				pbio.NewDelimitedWriter(s).WriteMsg(&holepunch_pb.HolePunch{
+					Type:     holepunch_pb.HolePunch_CONNECT.Enum(),
+					ObsAddrs: addrsToBytes([]ma.Multiaddr{ma.StringCast("/ip4/1.2.3.4/tcp/1234")}),
+				})
+				time.Sleep(5 * time.Second)
+			},
+			filter: func(_ peer.ID, _ []ma.Multiaddr) []ma.Multiaddr {
+				return []ma.Multiaddr{ma.StringCast("/ip4/10.1.2.3/tcp/22")}
+			},
+		},
 	}
 
 	for name, tc := range tcs {
