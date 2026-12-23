@@ -30,7 +30,7 @@ func (s *blockingWriteStream) SetDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *blockingWriteStream) Write(b []byte) (int, error) {
+func (s *blockingWriteStream) Write([]byte) (int, error) {
 	select {
 	case t := <-s.deadline:
 		time.Sleep(time.Until(t))
