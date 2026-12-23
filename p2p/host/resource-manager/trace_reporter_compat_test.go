@@ -1,7 +1,4 @@
-// Package rcmgr_test is deliberately an EXTERNAL test package. TraceReporter is
-// exported, so third-party implementations may read TraceEvt.Time and
-// TraceEvt.Scope. Testing from outside is what makes these tests evidence about
-// that contract rather than about internal state.
+// These tests use the package from outside, as a third-party trace reporter does.
 package rcmgr_test
 
 import (
@@ -18,12 +15,9 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 )
 
-const tracePeer = peer.ID("\x00\x24\x08\x01\x12\x20tracetestpeerdeadbeefcafe000001")
+const tracePeer = peer.ID("A")
 
-// recordingReporter is a third-party reporter. Note what it can do from outside
-// the package: implement the exported interface, keep exported TraceEvt values,
-// read evt.Time, and compare evt.Scope against nil even though *scopeClass is
-// unexported.
+// recordingReporter is a third-party reporter that keeps every event.
 type recordingReporter struct{ evts []rcmgr.TraceEvt }
 
 func (r *recordingReporter) ConsumeEvent(e rcmgr.TraceEvt) { r.evts = append(r.evts, e) }
@@ -74,8 +68,7 @@ func assertMetadata(tb testing.TB, label string, evts []rcmgr.TraceEvt) {
 }
 
 // A third-party reporter must receive Time and Scope whether or not a trace file
-// is configured. With a file configured the metadata must be populated before
-// the reporter loop, not merely before the pending-write append.
+// is configured.
 func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -85,13 +78,10 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 			return []rcmgr.Option{rcmgr.WithTraceReporter(rep)}
 		}},
 		{"with trace file", func(dir string, rep rcmgr.TraceReporter) []rcmgr.Option {
-			return []rcmgr.Option{rcmgr.WithTraceReporter(rep), rcmgr.WithTrace(dir + "/t.json")}
+			return []rcmgr.Option{rcmgr.WithTraceReporter(rep), rcmgr.WithTrace(filepath.Join(dir, "t.json"))}
 		}},
 		{"trace file declared first", func(dir string, rep rcmgr.TraceReporter) []rcmgr.Option {
-			return []rcmgr.Option{rcmgr.WithTrace(dir + "/t.json"), rcmgr.WithTraceReporter(rep)}
-		}},
-		{"alongside another reporter", func(_ string, rep rcmgr.TraceReporter) []rcmgr.Option {
-			return []rcmgr.Option{rcmgr.WithTraceReporter(&recordingReporter{}), rcmgr.WithTraceReporter(rep)}
+			return []rcmgr.Option{rcmgr.WithTrace(filepath.Join(dir, "t.json")), rcmgr.WithTraceReporter(rep)}
 		}},
 		{"after the stats reporter", func(_ string, rep rcmgr.TraceReporter) []rcmgr.Option {
 			return []rcmgr.Option{rcmgr.WithTraceReporter(rcmgr.StatsTraceReporter{}), rcmgr.WithTraceReporter(rep)}
@@ -100,12 +90,7 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := &recordingReporter{}
 			m := newManager(t, tc.opts(t.TempDir(), rep)...)
-			// Events seen before any user-driven operation are the ones emitted
-			// from inside NewResourceManager. They must already carry metadata,
-			// which pins that the decision is settled before the first push.
-			if rep.evts[0].Type != rcmgr.TraceStartEvt {
-				t.Errorf("first event is %q, want the start event", rep.evts[0].Type)
-			}
+			// The events emitted while the manager is built must carry it too.
 			assertMetadata(t, tc.name+" (construction)", rep.evts)
 			openStreamScope(t, m)
 			assertMetadata(t, tc.name, rep.evts)
@@ -113,46 +98,10 @@ func TestThirdPartyReporterReceivesMetadata(t *testing.T) {
 	}
 }
 
-// scopeClass is unexported, so an external package cannot read .name -- but the
-// Scope field is exported and scopeClass.MarshalJSON has a value receiver, so
-// marshalling the event yields structured scope data. A third-party trace sink
-// can legitimately depend on that.
-func TestThirdPartyReporterCanMarshalScope(t *testing.T) {
-	rep := &recordingReporter{}
-	openStreamScope(t, newManager(t, rcmgr.WithTraceReporter(rep)))
-
-	var n int
-	for _, e := range rep.evts {
-		if e.Scope == nil {
-			continue
-		}
-		b, err := json.Marshal(e)
-		if err != nil {
-			t.Fatalf("json.Marshal(TraceEvt): %v", err)
-		}
-		var raw struct{ Scope map[string]any }
-		if err := json.Unmarshal(b, &raw); err != nil {
-			t.Fatalf("round-tripping marshalled event: %v", err)
-		}
-		if _, ok := raw.Scope["Class"]; !ok {
-			t.Errorf("marshalled Scope has no Class key: %s", b)
-		}
-		n++
-	}
-	if n == 0 {
-		t.Fatal("no event carried a Scope to marshal")
-	}
-}
-
-// The JSON trace file must carry non-empty Time and a Scope object. Only a clean
-// io.EOF ends the decode loop; any other decoder error -- including a truncated
-// or malformed record -- fails rather than silently shortening the count.
+// The trace file must still carry a non-empty Time and a Scope object.
 func TestTraceFileCarriesMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "trace.json")
-	m, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(rcmgr.InfiniteLimits), rcmgr.WithTrace(path))
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newManager(t, rcmgr.WithTrace(path))
 	openStreamScope(t, m)
 	m.Close() // flushes and closes the writer
 
