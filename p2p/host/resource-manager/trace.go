@@ -26,9 +26,6 @@ type trace struct {
 	pendingWrites []any
 	reporters     []TraceReporter
 
-	// needEventMetadata is set once in Start. It is true when a trace file is
-	// configured or a reporter other than StatsTraceReporter is installed,
-	// since either can read Time and Scope.
 	needEventMetadata bool
 }
 
