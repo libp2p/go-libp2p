@@ -464,6 +464,10 @@ func (ids *idService) handlePush(s network.Stream) {
 }
 
 func (ids *idService) handleIdentifyRequest(s network.Stream) {
+	// Bound the whole exchange, as handlePush does. Without this a peer that
+	// stalls reading the response pins the inbound stream until the identify
+	// service's stream limit is reached, after which no new peer can identify.
+	_ = s.SetDeadline(time.Now().Add(ids.timeout))
 	_ = ids.sendIdentifyResp(s, false)
 }
 
