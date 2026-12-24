@@ -11,6 +11,8 @@ import (
 // It also allows to only consider a subset of received multi addresses
 // that remote peers announced to us.
 // Theoretically, this API also allows to add multi addresses in both cases.
+// Whatever FilterRemote returns, the hole puncher only takes public IP
+// addresses from it, and only a bounded number of them.
 func WithAddrFilter(f AddrFilter) Option {
 	return func(hps *Service) error {
 		hps.filter = f
