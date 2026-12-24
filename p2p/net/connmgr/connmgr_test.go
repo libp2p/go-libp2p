@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benbjohnson/clock"
@@ -366,6 +367,30 @@ func TestGetInfo(t *testing.T) {
 	if info.ConnCount != 1 {
 		t.Fatal("unexpected number of connections")
 	}
+}
+
+func TestBackgroundTrimUpdatesLastTrim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = time.Second
+		cm, err := NewConnManager(1, 2, WithGracePeriod(0), WithSilencePeriod(interval))
+		require.NoError(t, err)
+		defer cm.Close()
+
+		not := cm.Notifee()
+		for range 3 {
+			not.Connected(nil, randConn(t, not.Disconnected))
+		}
+		info := cm.GetInfo()
+		require.Equal(t, 3, info.ConnCount)
+		require.Zero(t, info.LastTrim)
+
+		time.Sleep(interval)
+		synctest.Wait()
+
+		info = cm.GetInfo()
+		require.Equal(t, 1, info.ConnCount)
+		require.Equal(t, time.Now(), info.LastTrim)
+	})
 }
 
 func TestDoubleConnection(t *testing.T) {

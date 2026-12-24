@@ -362,7 +362,7 @@ func (cm *BasicConnMgr) background() {
 		case <-cm.ctx.Done():
 			return
 		}
-		cm.trim()
+		cm.doTrim()
 	}
 }
 
