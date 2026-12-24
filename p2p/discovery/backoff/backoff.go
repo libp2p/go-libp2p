@@ -173,8 +173,46 @@ type exponentialBackoff struct {
 func (b *exponentialBackoff) Delay() time.Duration {
 	attempt := b.attempt
 	b.attempt++
-	return b.jitter(
-		time.Duration(math.Pow(b.base, float64(attempt))*float64(b.timeUnits))+b.offset, b.min, b.max, b.rng)
+
+	scaled := float64(b.timeUnits)
+	if scaled != 0 {
+		scaled *= math.Pow(b.base, float64(attempt))
+	}
+	return b.jitter(saturatingDuration(scaled, b.offset), b.min, b.max, b.rng)
+}
+
+func saturatingDuration(scaled float64, offset time.Duration) time.Duration {
+	const durationLimit = 0x1p63
+
+	// An offset of the opposite sign can bring an out-of-range value back into
+	// range. Shift 2^63 between the operands to preserve the integer offset.
+	switch {
+	case scaled >= durationLimit && offset < 0:
+		scaled -= durationLimit
+		offset -= math.MinInt64
+	case scaled < -durationLimit && offset > 0:
+		scaled += durationLimit
+		offset += math.MinInt64
+	}
+
+	switch {
+	case scaled >= durationLimit:
+		return math.MaxInt64
+	case scaled < -durationLimit:
+		return math.MinInt64
+	case math.IsNaN(scaled):
+		return offset
+	}
+
+	duration := time.Duration(scaled)
+	switch {
+	case offset > 0 && duration > math.MaxInt64-offset:
+		return math.MaxInt64
+	case offset < 0 && duration < math.MinInt64-offset:
+		return math.MinInt64
+	default:
+		return duration + offset
+	}
 }
 
 // NewExponentialDecorrelatedJitter creates a BackoffFactory with backoff of the roughly of the form base^x where x is the attempt number.
