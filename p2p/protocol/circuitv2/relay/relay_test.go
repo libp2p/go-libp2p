@@ -379,3 +379,71 @@ func TestRelayLimitData(t *testing.T) {
 	}
 
 }
+
+func TestRelayLimitZeroIsUnlimited(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit relay.RelayLimit
+	}{
+		{name: "zero duration", limit: relay.RelayLimit{Duration: 0, Data: 1 << 20}},
+		{name: "zero data", limit: relay.RelayLimit{Duration: time.Minute, Data: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			hosts, upgraders := getNetHosts(t, ctx, 3)
+			addTransport(t, hosts[0], upgraders[0])
+			addTransport(t, hosts[2], upgraders[2])
+
+			msg := []byte("relayed without limits")
+			rch := make(chan []byte, 1)
+			hosts[0].SetStreamHandler("test", func(s network.Stream) {
+				defer s.Close()
+				defer close(rch)
+
+				buf, err := io.ReadAll(s)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				rch <- buf
+			})
+
+			rc := relay.DefaultResources()
+			limit := tc.limit
+			rc.Limit = &limit
+
+			r, err := relay.New(hosts[1], relay.WithResources(rc))
+			require.NoError(t, err)
+			defer r.Close()
+
+			connect(t, hosts[0], hosts[1])
+			connect(t, hosts[1], hosts[2])
+
+			rinfo := hosts[1].Peerstore().PeerInfo(hosts[1].ID())
+			_, err = client.Reserve(ctx, hosts[0], rinfo)
+			require.NoError(t, err)
+
+			raddr, err := ma.NewMultiaddr(fmt.Sprintf("/p2p/%s/p2p-circuit/p2p/%s", hosts[1].ID(), hosts[0].ID()))
+			require.NoError(t, err)
+
+			err = hosts[2].Connect(ctx, peer.AddrInfo{ID: hosts[0].ID(), Addrs: []ma.Multiaddr{raddr}})
+			require.NoError(t, err)
+
+			s, err := hosts[2].NewStream(network.WithAllowLimitedConn(ctx, "test"), hosts[0].ID(), "test")
+			require.NoError(t, err)
+
+			time.Sleep(100 * time.Millisecond)
+			_, err = s.Write(msg)
+			require.NoError(t, err)
+			require.NoError(t, s.CloseWrite())
+
+			select {
+			case buf := <-rch:
+				require.Equal(t, msg, buf)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for relayed data")
+			}
+		})
+	}
+}
