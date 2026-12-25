@@ -13,6 +13,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/gologshim"
 	"github.com/libp2p/go-netroute"
 	ma "github.com/multiformats/go-multiaddr"
@@ -72,6 +73,14 @@ type ConnManager struct {
 	verifySourceAddress func(addr net.Addr) bool
 
 	qlogTracerDir string
+
+	// initialStreamWindow and initialConnWindow, if not zero, are the initial receive windows of
+	// every connection (InitialReceiveWindows); accountInitialWindow makes the QUIC and
+	// WebTransport transports reserve the initial connection window in each connection's
+	// resource scope (AccountInitialConnectionWindow).
+	initialStreamWindow  uint64
+	initialConnWindow    uint64
+	accountInitialWindow bool
 }
 
 type quicListenerEntry struct {
@@ -111,6 +120,10 @@ func NewConnManager(statelessResetKey quic.StatelessResetKey, tokenKey quic.Toke
 	}
 
 	quicConf := quicConfig.Clone()
+	if cm.initialStreamWindow != 0 {
+		quicConf.InitialStreamReceiveWindow = cm.initialStreamWindow
+		quicConf.InitialConnectionReceiveWindow = cm.initialConnWindow
+	}
 	// quic-go takes care of disabling this if QLOGDIR Environment variable isn't present
 	quicConf.Tracer = qlog.DefaultConnectionTracer
 	serverConfig := quicConf.Clone()
@@ -430,5 +443,55 @@ func newQUICTransport(
 		StatelessResetKey:   statelessResetKey,
 		ConnContext:         connContext,
 		VerifySourceAddress: verifySourceAddress,
+	}
+}
+
+// InitialConnectionWindowReservation is how many bytes are reserved in the resource scope of each
+// connection when it opens: the initial connection receive window with AccountInitialConnectionWindow,
+// else 0.
+func (c *ConnManager) InitialConnectionWindowReservation() int {
+	if !c.accountInitialWindow {
+		return 0
+	}
+	w := c.clientConfig.InitialConnectionReceiveWindow
+	if w == 0 {
+		w = defaultInitialConnectionReceiveWindow
+	}
+	return int(w)
+}
+
+// ReserveInitialConnectionWindow reserves InitialConnectionWindowReservation bytes in scope, if not
+// zero. Transports call it for each connection they dial; the scope's Done releases it. Inbound
+// connections get their reservation from the ConnContext callback installed by
+// AccountInitialConnectionWindow.
+func (c *ConnManager) ReserveInitialConnectionWindow(scope network.ResourceScope) error {
+	n := c.InitialConnectionWindowReservation()
+	if n == 0 {
+		return nil
+	}
+	return scope.ReserveMemory(n, network.ReservationPriorityAlways)
+}
+
+// inboundScope opens the resource scope of an inbound connection, as the default ConnContext of
+// libp2p does, and reserves the initial connection window in it before quic-go creates the
+// connection. The accepted connection reuses this scope.
+func (c *ConnManager) inboundScope(rm network.ResourceManager) connContextFunc {
+	return func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+		// even if creating the quic maddr fails, let the rcmgr decide what to do with the connection
+		addr, err := ToQuicMultiaddr(info.RemoteAddr, quic.Version1)
+		if err != nil {
+			addr = nil
+		}
+		scope, err := rm.OpenConnection(network.DirInbound, false, addr)
+		if err != nil {
+			return ctx, err
+		}
+		if err := c.ReserveInitialConnectionWindow(scope); err != nil {
+			scope.Done()
+			return ctx, err
+		}
+		// Released when the connection ends, including connections that never reach Accept.
+		context.AfterFunc(ctx, scope.Done)
+		return network.WithConnManagementScope(ctx, scope), nil
 	}
 }
