@@ -376,6 +376,18 @@ func chainResolvers(ctx context.Context, addrs []ma.Multiaddr, outputLimit int, 
 	return addrs, errs
 }
 
+// publicIPsOnly wraps a DNS resolve function to drop the IP addresses it returns that are not public.
+// A name it returns is kept for the next resolver.
+func publicIPsOnly(resolve func(context.Context, ma.Multiaddr, int) ([]ma.Multiaddr, error)) func(context.Context, ma.Multiaddr, int) ([]ma.Multiaddr, error) {
+	return func(ctx context.Context, maddr ma.Multiaddr, outputLimit int) ([]ma.Multiaddr, error) {
+		addrs, err := resolve(ctx, maddr, outputLimit)
+		return ma.FilterAddrs(addrs, func(a ma.Multiaddr) bool {
+			_, ipErr := manet.ToIP(a)
+			return ipErr != nil || manet.IsPublicAddr(a)
+		}), err
+	}
+}
+
 // resolveAddrs resolves DNS/DNSADDR components in the given peer's addresses.
 // We want to resolve the DNS components to IP addresses becase we want the
 // swarm to manage ranking and dialing multiple connections, and a single DNS
@@ -442,6 +454,10 @@ func (s *Swarm) resolveAddrs(ctx context.Context, pi peer.AddrInfo) []ma.Multiad
 	dnsResolver := resolver{
 		canResolve: startsWithDNSComponent,
 		resolve:    s.multiaddrResolver.ResolveDNSComponent,
+	}
+	if publicOnly, _ := network.GetPublicResolvedAddrsOnly(ctx); publicOnly {
+		dnsAddrResolver.resolve = publicIPsOnly(dnsAddrResolver.resolve)
+		dnsResolver.resolve = publicIPsOnly(dnsResolver.resolve)
 	}
 	addrs, errs := chainResolvers(ctx, pi.Addrs, maximumResolvedAddresses, []resolver{dnsAddrResolver, skipResolver, tptResolver, dnsResolver})
 	for _, err := range errs {
