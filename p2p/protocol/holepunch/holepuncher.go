@@ -113,10 +113,11 @@ func (hp *holePuncher) directConnect(rp peer.ID) error {
 	for _, a := range hp.host.Peerstore().Addrs(rp) {
 		if !isRelayAddress(a) && manet.IsPublicAddr(a) {
 			forceDirectConnCtx := network.WithForceDirectDial(hp.ctx, "hole-punching")
+			forceDirectConnCtx = network.WithPublicResolvedAddrsOnly(forceDirectConnCtx, "hole-punching")
 			dialCtx, cancel := context.WithTimeout(forceDirectConnCtx, hp.directDialTimeout)
 
 			tstart := time.Now()
-			// This dials *all* addresses, public and private, from the peerstore.
+			// This dials *all* addresses, public and private, from the peerstore, but follows a DNS name only to a public address.
 			err := hp.host.Connect(dialCtx, peer.AddrInfo{ID: rp})
 			dt := time.Since(tstart)
 			cancel()

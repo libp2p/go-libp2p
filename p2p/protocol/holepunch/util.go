@@ -51,6 +51,7 @@ func getDirectConnection(h host.Host, p peer.ID) network.Conn {
 func holePunchConnect(ctx context.Context, host host.Host, pi peer.AddrInfo, isClient bool) error {
 	holePunchCtx := network.WithSimultaneousConnect(ctx, isClient, "hole-punching")
 	forceDirectConnCtx := network.WithForceDirectDial(holePunchCtx, "hole-punching")
+	forceDirectConnCtx = network.WithPublicResolvedAddrsOnly(forceDirectConnCtx, "hole-punching")
 
 	log.Debug("holepunchConnect", "source_peer", host.ID(), "destination_peer", pi.ID, "addrs", pi.Addrs)
 	if err := host.Connect(forceDirectConnCtx, pi); err != nil {

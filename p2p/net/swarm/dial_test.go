@@ -72,6 +72,10 @@ func TestBasicDialPeerWithResolver(t *testing.T) {
 
 	s1.Peerstore().AddAddrs(s2.LocalPeer(), s2Addrs, peerstore.PermanentAddrTTL)
 
+	// The name resolves to a loopback address, so a dial that follows names only to public addresses has nothing to dial.
+	_, err = s1.DialPeer(network.WithPublicResolvedAddrsOnly(context.Background(), "test"), s2.LocalPeer())
+	require.ErrorIs(t, err, swarm.ErrNoGoodAddresses)
+
 	c, err := s1.DialPeer(context.Background(), s2.LocalPeer())
 	require.NoError(t, err)
 
