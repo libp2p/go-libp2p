@@ -17,4 +17,6 @@ var quicConfig = &quic.Config{
 	EnableDatagrams: true,
 	// Required for WebTransport
 	EnableStreamResetPartialDelivery: true,
+	// Required for WebTransport. The QUIC transport releases the credit on accept.
+	RequireStreamCreditRelease: true,
 }
