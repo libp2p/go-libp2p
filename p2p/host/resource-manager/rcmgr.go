@@ -383,7 +383,9 @@ func (r *resourceManager) OpenConnection(dir network.Direction, usefd bool, endp
 }
 
 func (r *resourceManager) openConnection(dir network.Direction, usefd bool, endpoint multiaddr.Multiaddr, ip netip.Addr) (network.ConnManagementScope, error) {
-	if !r.connRateLimiter.Allow(ip) {
+	// Outbound connections to localhost skip the rate limiter, so a flood of
+	// inbound localhost connections can't stop this node from dialing local peers.
+	if (dir != network.DirOutbound || !ip.IsLoopback()) && !r.connRateLimiter.Allow(ip) {
 		return nil, errors.New("rate limit exceeded")
 	}
 
