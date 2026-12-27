@@ -49,6 +49,9 @@ func (ad *activeDial) dial(ctx context.Context) (*Conn, error) {
 	if simConnect, isClient, reason := network.GetSimultaneousConnect(ctx); simConnect {
 		dialCtx = network.WithSimultaneousConnect(dialCtx, isClient, reason)
 	}
+	if publicOnly, reason := network.GetPublicResolvedAddrsOnly(ctx); publicOnly {
+		dialCtx = network.WithPublicResolvedAddrsOnly(dialCtx, reason)
+	}
 
 	resch := make(chan dialResponse, 1)
 	select {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -195,6 +196,71 @@ func TestAddrResolution(t *testing.T) {
 	require.Len(t, addrs, 2)
 	matest.AssertMultiaddrsContain(t, addrs, addr1)
 	matest.AssertMultiaddrsContain(t, addrs, addr2)
+}
+
+func TestAddrsForDialPublicResolvedAddrsOnly(t *testing.T) {
+	p := test.RandPeerIDFatal(t)
+	backend := &madns.MockResolver{
+		IP: map[string][]net.IPAddr{
+			"public.example.com":   {{IP: net.ParseIP("1.2.3.4")}},
+			"public.test":          {{IP: net.ParseIP("9.9.9.9")}},
+			"internal.example.com": {{IP: net.ParseIP("10.0.0.1")}},
+			// 192.0.2.1 is in a documentation range: not private, not public either.
+			"mixed.example.com": {{IP: net.ParseIP("5.6.7.8")}, {IP: net.ParseIP("192.168.1.1")}, {IP: net.ParseIP("192.0.2.1")}},
+		},
+		TXT: map[string][]string{"_dnsaddr.example.com": {
+			"dnsaddr=/ip4/8.8.4.4/tcp/3/p2p/" + p.String(),
+			"dnsaddr=/ip4/127.0.0.1/tcp/3/p2p/" + p.String(),
+			"dnsaddr=/dns4/internal.example.com/tcp/4/p2p/" + p.String(),
+			"dnsaddr=/dns4/public.example.com/tcp/4/p2p/" + p.String(),
+			// IsPublicAddr is false for a .test name. It is still resolved, and judged by what it resolves to.
+			"dnsaddr=/dns4/public.test/tcp/4/p2p/" + p.String(),
+		}},
+	}
+	resolver, err := madns.NewResolver(madns.WithDefaultResolver(backend))
+	require.NoError(t, err)
+	s := newTestSwarmWithResolver(t, resolver)
+
+	s.peers.AddAddrs(p, []ma.Multiaddr{
+		ma.StringCast("/dns4/public.example.com/tcp/1"),
+		ma.StringCast("/dns4/internal.example.com/tcp/1"),
+		ma.StringCast("/dns4/mixed.example.com/tcp/2"),
+		ma.StringCast("/dnsaddr/example.com"),
+		ma.StringCast("/ip4/8.8.8.8/tcp/5"),
+		ma.StringCast("/ip4/192.168.1.2/tcp/5"),
+	}, time.Hour)
+	// Addresses that were not behind a name are dialed with or without the option, public or not.
+	want := []ma.Multiaddr{
+		ma.StringCast("/ip4/1.2.3.4/tcp/1"),
+		ma.StringCast("/ip4/5.6.7.8/tcp/2"),
+		ma.StringCast("/ip4/8.8.4.4/tcp/3"),
+		ma.StringCast("/ip4/1.2.3.4/tcp/4"),
+		ma.StringCast("/ip4/9.9.9.9/tcp/4"),
+		ma.StringCast("/ip4/8.8.8.8/tcp/5"),
+		ma.StringCast("/ip4/192.168.1.2/tcp/5"),
+	}
+	nonPublicFromNames := []ma.Multiaddr{
+		ma.StringCast("/ip4/10.0.0.1/tcp/1"),
+		ma.StringCast("/ip4/192.168.1.1/tcp/2"),
+		ma.StringCast("/ip4/192.0.2.1/tcp/2"),
+		ma.StringCast("/ip4/127.0.0.1/tcp/3"),
+		ma.StringCast("/ip4/10.0.0.1/tcp/4"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	mas, _, err := s.addrsForDial(network.WithPublicResolvedAddrsOnly(ctx, "test"), p)
+	require.NoError(t, err)
+	matest.AssertMultiaddrsMatch(t, want, mas)
+	// What was dropped is not kept for later dials either.
+	for _, a := range nonPublicFromNames {
+		require.NotContains(t, s.peers.Addrs(p), a)
+	}
+
+	// Without the option a name is followed wherever it resolves to.
+	mas, _, err = s.addrsForDial(ctx, p)
+	require.NoError(t, err)
+	matest.AssertMultiaddrsMatch(t, slices.Concat(want, nonPublicFromNames), mas)
 }
 
 func TestAddrResolutionRecursive(t *testing.T) {

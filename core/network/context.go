@@ -11,12 +11,14 @@ import (
 var DialPeerTimeout = 60 * time.Second
 
 type noDialCtxKey struct{}
+type publicResolvedAddrsOnlyCtxKey struct{}
 type dialPeerTimeoutCtxKey struct{}
 type forceDirectDialCtxKey struct{}
 type allowLimitedConnCtxKey struct{}
 type simConnectCtxKey struct{ isClient bool }
 
 var noDial = noDialCtxKey{}
+var publicResolvedAddrsOnly = publicResolvedAddrsOnlyCtxKey{}
 var forceDirectDial = forceDirectDialCtxKey{}
 var allowLimitedConn = allowLimitedConnCtxKey{}
 var simConnectIsServer = simConnectCtxKey{}
@@ -60,6 +62,25 @@ func GetSimultaneousConnect(ctx context.Context) (simconnect bool, isClient bool
 		return true, false, v.(string)
 	}
 	return false, false, ""
+}
+
+// EXPERIMENTAL
+// WithPublicResolvedAddrsOnly constructs a new context with an option that instructs the network
+// to dial what a DNS name resolves to only if it is a public IP address. Addresses that are not
+// behind a DNS name are not affected, nor is an address that an earlier dial already resolved.
+func WithPublicResolvedAddrsOnly(ctx context.Context, reason string) context.Context {
+	return context.WithValue(ctx, publicResolvedAddrsOnly, reason)
+}
+
+// EXPERIMENTAL
+// GetPublicResolvedAddrsOnly returns true if the public resolved addrs only option is set in the context.
+func GetPublicResolvedAddrsOnly(ctx context.Context) (publicOnly bool, reason string) {
+	v := ctx.Value(publicResolvedAddrsOnly)
+	if v != nil {
+		return true, v.(string)
+	}
+
+	return false, ""
 }
 
 // WithNoDial constructs a new context with an option that instructs the network

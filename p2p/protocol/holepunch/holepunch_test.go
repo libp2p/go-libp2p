@@ -65,6 +65,31 @@ func (m mockMaddrFilter) FilterRemote(remoteID peer.ID, maddrs []ma.Multiaddr) [
 
 var _ holepunch.AddrFilter = &mockMaddrFilter{}
 
+// lookupRecorder counts the DNS lookups a host makes, and those made by a dial
+// that would follow a name to a non-public address.
+type lookupRecorder struct {
+	total, unrestricted atomic.Int32
+}
+
+func (r *lookupRecorder) record(ctx context.Context) {
+	r.total.Add(1)
+	if publicOnly, _ := network.GetPublicResolvedAddrsOnly(ctx); !publicOnly {
+		r.unrestricted.Add(1)
+	}
+}
+
+func (r *lookupRecorder) ResolveDNSAddr(ctx context.Context, _ peer.ID, _ ma.Multiaddr, _, _ int) ([]ma.Multiaddr, error) {
+	r.record(ctx)
+	return nil, nil
+}
+
+func (r *lookupRecorder) ResolveDNSComponent(ctx context.Context, _ ma.Multiaddr, _ int) ([]ma.Multiaddr, error) {
+	r.record(ctx)
+	return nil, nil
+}
+
+var _ network.MultiaddrDNSResolver = &lookupRecorder{}
+
 func newIDService(t *testing.T, h host.Host) identify.IDService {
 	ids, err := identify.NewIDService(h)
 	require.NoError(t, err)
@@ -254,8 +279,13 @@ func TestEndToEndSimConnect(t *testing.T) {
 				libp2p.ListenAddrs(ma.StringCast("/ip4/2.2.0.1/udp/8000/quic-v1")),
 				libp2p.ResourceManager(&network.NullResourceManager{}),
 				libp2p.ForceReachabilityPrivate(),
+				// h1 also advertises a DNS name, so h2 has a name to resolve when it dials h1.
+				libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
+					return append(addrs, ma.StringCast("/dns4/example.com/udp/8000/quic-v1"))
+				}),
 			)
 
+			h2Lookups := &lookupRecorder{}
 			h2 := MustNewHost(t,
 				quicSimnet(false, router),
 				libp2p.ListenAddrs(ma.StringCast("/ip4/2.2.0.2/udp/8001/quic-v1")),
@@ -263,6 +293,7 @@ func TestEndToEndSimConnect(t *testing.T) {
 				connectToRelay(&relay),
 				libp2p.EnableHolePunching(holepunch.WithTracer(h2tr), holepunch.DirectDialTimeout(100*time.Millisecond)),
 				libp2p.ForceReachabilityPrivate(),
+				libp2p.MultiaddrResolver(h2Lookups),
 			)
 
 			defer h1.Close()
@@ -306,6 +337,10 @@ func TestEndToEndSimConnect(t *testing.T) {
 			if len(h1Events) == 3 {
 				require.Equal(t, holepunch.EndHolePunchEvtT, h1Events[2].Type)
 			}
+
+			// h2 only dials h1 to hole punch, and those dials follow a name only to a public address.
+			require.Positive(t, h2Lookups.total.Load())
+			require.Zero(t, h2Lookups.unrestricted.Load())
 		})
 	}
 }
