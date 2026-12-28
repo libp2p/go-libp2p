@@ -1,9 +1,12 @@
 package upgrader
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,7 +94,7 @@ func TestAcceptReleasesScopeOfClosedConn(t *testing.T) {
 	require.NoError(t, err)
 
 	liveConn := &transportConn{MuxedConn: &closedMuxedConn{}, scope: live}
-	got, err := acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: dead}, liveConn)
+	got, err := acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: dead, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}}, liveConn)
 	require.NoError(t, err)
 	require.Same(t, liveConn, got)
 
@@ -141,7 +144,7 @@ func TestAcceptReleasesPerIPLimitOfClosedConn(t *testing.T) {
 	for i := range 20 {
 		s, err := rm.OpenConnection(network.DirInbound, true, addr)
 		require.NoErrorf(t, err, "IP refused after %d conns closed before Accept", i)
-		_, err = acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: s})
+		_, err = acceptFrom(&transportConn{MuxedConn: &closedMuxedConn{closed: true}, scope: s, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}})
 		require.Error(t, err)
 		require.Eventually(t, func() bool { return systemStat(t, rm).NumConnsInbound == 0 }, 5*time.Second, time.Millisecond)
 	}
@@ -159,7 +162,7 @@ func TestAcceptDoesNotBlockOnClose(t *testing.T) {
 	liveConn := &transportConn{MuxedConn: &closedMuxedConn{}, scope: &network.NullScope{}}
 	done := make(chan transport.CapableConn, 1)
 	go func() {
-		c, _ := acceptFrom(&transportConn{MuxedConn: &blockingCloseConn{closedMuxedConn{closed: true}, unblock}, scope: dead}, liveConn)
+		c, _ := acceptFrom(&transportConn{MuxedConn: &blockingCloseConn{closedMuxedConn{closed: true}, unblock}, scope: dead, ConnMultiaddrs: testAddrs{}, ConnSecurity: testSecurity{}}, liveConn)
 		done <- c
 	}()
 	select {
@@ -174,3 +177,40 @@ func TestAcceptDoesNotBlockOnClose(t *testing.T) {
 	close(unblock)
 	require.Eventually(t, func() bool { return systemStat(t, rm).NumConnsInbound == 0 }, 5*time.Second, time.Millisecond)
 }
+
+// A conn that is dropped because it was closed before Accept leaves a log line.
+func TestAcceptLogsDroppedConn(t *testing.T) {
+	var out bytes.Buffer
+	old := log
+	log = slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	defer func() { log = old }()
+
+	rm := newTestRcmgr(t)
+	scope, err := rm.OpenConnection(network.DirInbound, true, ma.StringCast("/ip4/127.0.0.1/tcp/1"))
+	require.NoError(t, err)
+	liveConn := &transportConn{MuxedConn: &closedMuxedConn{}}
+	dead := &transportConn{
+		MuxedConn:      &closedMuxedConn{closed: true},
+		ConnMultiaddrs: testAddrs{},
+		ConnSecurity:   testSecurity{},
+		scope:          scope,
+	}
+	got, err := acceptFrom(dead, liveConn)
+	require.NoError(t, err)
+	require.Same(t, liveConn, got)
+
+	logged := out.String()
+	require.Equal(t, 1, strings.Count(logged, "dropping connection that was closed before it was accepted"), logged)
+	require.Contains(t, logged, "remote_peer="+peer.ID("dead").String())
+	require.Contains(t, logged, "remote_multiaddr=/ip4/1.2.3.4/tcp/5")
+	require.Contains(t, logged, "local_multiaddr=/ip4/127.0.0.1/tcp/1")
+}
+
+type testAddrs struct{}
+
+func (testAddrs) LocalMultiaddr() ma.Multiaddr  { return ma.StringCast("/ip4/127.0.0.1/tcp/1") }
+func (testAddrs) RemoteMultiaddr() ma.Multiaddr { return ma.StringCast("/ip4/1.2.3.4/tcp/5") }
+
+type testSecurity struct{ network.ConnSecurity }
+
+func (testSecurity) RemotePeer() peer.ID { return "dead" }
