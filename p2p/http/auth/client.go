@@ -122,6 +122,17 @@ func canonicalHostPort(u *url.URL) string {
 // over libp2p streams, whose round tripper ignores the URL host. A wrapper that
 // must keep tokens endpoint-scoped should forward PeerIDAuthEndpoint.
 func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, req *http.Request) (peer.ID, *http.Response, error) {
+	return a.AuthenticateServerWithRoundTripper(rt, req, "")
+}
+
+// AuthenticateServerWithRoundTripper is like AuthenticateWithRoundTripper, but
+// fails unless the server proves it is serverID; a server presenting another
+// key fails with sec.ErrPeerIDMismatch. Only the body waits for the server to
+// be verified; the method, URL and headers are sent with the first request. It
+// doesn't use cached bearer tokens, since a server accepting one doesn't prove
+// who it is, but it stores the token it gets. An empty serverID accepts any
+// server.
+func (a *ClientPeerIDAuth) AuthenticateServerWithRoundTripper(rt http.RoundTripper, req *http.Request, serverID peer.ID) (peer.ID, *http.Response, error) {
 	hostname := req.Host
 	// Tokens are only reused with the endpoint they were obtained from. A bearer
 	// token doesn't authenticate the server, so sending it to a different
@@ -130,11 +141,12 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 	key, reusable := tokenKeyFor(rt, req)
 	ti, hasToken := a.tm.get(key, a.TokenTTL)
 	handshake := handshake.PeerIDAuthHandshakeClient{
-		Hostname: hostname,
-		PrivKey:  a.PrivKey,
+		Hostname:         hostname,
+		PrivKey:          a.PrivKey,
+		ExpectedServerID: serverID,
 	}
 
-	if hasToken {
+	if hasToken && serverID == "" {
 		// We have a token. Attempt to use that, but fallback to server initiated challenge if it fails.
 		peer, resp, err := a.doWithToken(rt, req, key, ti)
 		switch {
@@ -161,6 +173,9 @@ func (a *ClientPeerIDAuth) AuthenticateWithRoundTripper(rt http.RoundTripper, re
 		// We didn't have a handshake token, so we initiate the handshake.
 		// If our token was rejected, the server initiates the handshake.
 		handshake.SetInitiateChallenge()
+		// Clear the body on a copy: http.Client builds a 307 or 308 redirect
+		// from the caller's request.
+		req = req.Clone(req.Context())
 	}
 
 	serverPeerID, resp, err := a.runHandshake(rt, req, clearBody(req), &handshake)
@@ -239,12 +254,19 @@ func (a *ClientPeerIDAuth) runHandshake(rt http.RoundTripper, req *http.Request,
 	maxSteps := 5 // Avoid infinite loops in case of buggy handshake. Shouldn't happen.
 	var resp *http.Response
 
+	sentBody := false
+	defer func() {
+		// The transport closes the body once it's sent. Until then, we must.
+		if !sentBody && b.body != nil {
+			b.body.Close()
+		}
+	}()
+
 	err := hs.Run()
 	if err != nil {
 		return "", nil, err
 	}
 
-	sentBody := false
 	for !hs.HandshakeDone() || !sentBody {
 		if resp != nil && resp.Body != nil {
 			// If there was a prior response, close it.

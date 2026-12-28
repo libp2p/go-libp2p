@@ -81,6 +81,8 @@ func (c *conn) AcceptStream() (network.MuxedStream, error) {
 	if err != nil {
 		return nil, parseStreamError(err)
 	}
+	// Give the peer a new stream when this one completes.
+	qstr.ReleaseStreamCredit()
 	return &stream{Stream: qstr}, nil
 }
 

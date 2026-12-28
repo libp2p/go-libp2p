@@ -8,6 +8,7 @@ import (
 	"io"
 	mrand "math/rand"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,9 +20,9 @@ import (
 	tpt "github.com/libp2p/go-libp2p/core/transport"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 
+	"github.com/marcopolo/simnet"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/quic-go/quic-go"
-	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -563,40 +564,48 @@ func TestStatelessReset(t *testing.T) {
 	}
 }
 
-func newUDPConnLocalhost(t testing.TB, port int) (*net.UDPConn, func()) {
-	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	require.NoError(t, err)
-	return conn, func() { conn.Close() }
+// simRouter is a simnet router that can drop all packets.
+type simRouter struct {
+	simnet.PerfectRouter
+	drop     atomic.Bool
+	nextPort atomic.Uint32
+}
+
+func (r *simRouter) RecvPacket(p *simnet.Packet) {
+	if !r.drop.Load() {
+		r.PerfectRouter.RecvPacket(p)
+	}
+}
+
+func (r *simRouter) listenUDP(_ string, laddr *net.UDPAddr) (net.PacketConn, error) {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: laddr.Port}
+	if addr.Port == 0 {
+		addr.Port = 10000 + int(r.nextPort.Add(1))
+	}
+	c := simnet.NewBlockingSimConn(addr)
+	c.SetUpPacketReceiver(r)
+	r.AddNode(addr, c)
+	return c, nil
 }
 
 func testStatelessReset(t *testing.T, tc *connTestCase) {
 	serverID, serverKey := createPeer(t)
 	_, clientKey := createPeer(t)
 
-	serverTransport, err := NewTransport(serverKey, newConnManager(t, tc.Options...), nil, nil, nil)
+	router := &simRouter{}
+	opts := append(slices.Clone(tc.Options), quicreuse.OverrideListenUDP(router.listenUDP))
+
+	serverTransport, err := NewTransport(serverKey, newConnManager(t, opts...), nil, nil, nil)
 	require.NoError(t, err)
 	defer serverTransport.(io.Closer).Close()
 	ln := runServer(t, serverTransport, "/ip4/127.0.0.1/udp/0/quic-v1")
-
-	var drop atomic.Uint32
-	dropCallback := func(quicproxy.Direction, net.Addr, net.Addr, []byte) bool { return drop.Load() > 0 }
-	proxyConn, cleanup := newUDPConnLocalhost(t, 0)
-	proxy := quicproxy.Proxy{
-		Conn:       proxyConn,
-		ServerAddr: ln.Addr().(*net.UDPAddr),
-		DropPacket: dropCallback,
-	}
-	err = proxy.Start()
-	require.NoError(t, err)
+	serverAddr := ln.Multiaddr()
 
 	// establish a connection
-	clientTransport, err := NewTransport(clientKey, newConnManager(t, tc.Options...), nil, nil, nil)
+	clientTransport, err := NewTransport(clientKey, newConnManager(t, opts...), nil, nil, nil)
 	require.NoError(t, err)
 	defer clientTransport.(io.Closer).Close()
-	proxyAddr, err := quicreuse.ToQuicMultiaddr(proxy.LocalAddr(), quic.Version1)
-	require.NoError(t, err)
-	conn, err := clientTransport.Dial(context.Background(), proxyAddr, serverID)
+	conn, err := clientTransport.Dial(context.Background(), serverAddr, serverID)
 	require.NoError(t, err)
 	connChan := make(chan tpt.CapableConn)
 	go func() {
@@ -615,33 +624,20 @@ func testStatelessReset(t *testing.T, tc *connTestCase) {
 	_, err = str.Read(make([]byte, 6))
 	require.NoError(t, err)
 
-	// Stop forwarding packets and close the server.
+	// Drop all packets and close the server.
 	// This prevents the CONNECTION_CLOSE from reaching the client.
-	drop.Store(1)
+	router.drop.Store(true)
 	ln.Close()
 	(<-connChan).Close()
-	proxyLocalPort := proxy.LocalAddr().(*net.UDPAddr).Port
-	proxy.Close()
-	cleanup()
 
-	// Start another listener (on a different port).
-	ln, err = serverTransport.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+	// Restart the server on the same address, with the same stateless reset key.
+	// The new node replaces the old one in the router.
+	serverTransport2, err := NewTransport(serverKey, newConnManager(t, opts...), nil, nil, nil)
 	require.NoError(t, err)
+	defer serverTransport2.(io.Closer).Close()
+	ln = runServer(t, serverTransport2, serverAddr.String())
 	defer ln.Close()
-	// Now that the new server is up, re-enable packet forwarding.
-	drop.Store(0)
-
-	proxyConn, cleanup = newUDPConnLocalhost(t, proxyLocalPort)
-	defer cleanup()
-	// Recreate the proxy, such that its client-facing port stays constant.
-	proxyBis := quicproxy.Proxy{
-		Conn:       proxyConn,
-		ServerAddr: ln.Addr().(*net.UDPAddr),
-		DropPacket: dropCallback,
-	}
-	err = proxyBis.Start()
-	require.NoError(t, err)
-	defer proxyBis.Close()
+	router.drop.Store(false)
 
 	// Trigger something (not too small) to be sent, so that we receive the stateless reset.
 	// The new server doesn't have any state for the previously established connection.
