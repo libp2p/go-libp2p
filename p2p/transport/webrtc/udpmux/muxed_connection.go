@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 
 	pool "github.com/libp2p/go-buffer-pool"
@@ -28,6 +29,8 @@ type muxedConnection struct {
 	queue      chan packet
 	mux        *UDPMux
 	localUfrag string
+	// claimed is set once an ICE agent has taken the connection with GetConn.
+	claimed atomic.Bool
 }
 
 var _ net.PacketConn = &muxedConnection{}
@@ -81,9 +84,9 @@ func (c *muxedConnection) Close() error {
 	//
 	// Removing the connection from the mux or closing the connection
 	// must trigger the other.
-	// Doing this here ensures we don't need to call both RemoveConnByUfrag
-	// and close on all code paths.
-	c.mux.RemoveConnByUfrag(c.localUfrag)
+	// Doing this here ensures we don't need to call both Remove and close
+	// on all code paths.
+	c.mux.Remove(c.localUfrag)
 	return nil
 }
 

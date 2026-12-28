@@ -125,6 +125,7 @@ func (mux *UDPMux) GetConn(localUfrag string, addr net.Addr) (net.PacketConn, er
 	default:
 		isIPv6 := ok && a.IP.To4() == nil
 		_, conn := mux.getOrCreateConn(localUfrag, isIPv6, mux, addr)
+		conn.claimed.Store(true)
 		return conn, nil
 	}
 }
@@ -306,16 +307,36 @@ func credentialsFromSTUNMessage(msg *stun.Message) (localUfrag, remoteUfrag, rem
 
 // RemoveConnByUfrag removes the connection associated with the local (server)
 // ufrag and all the addresses associated with that connection. This method is
-// called by pion when a peerconnection is closed, always with the connection's
-// local ufrag, which credentialsFromSTUNMessage has already validated as
-// non-empty.
+// called by pion, always with the connection's local ufrag, which
+// credentialsFromSTUNMessage has already validated as non-empty.
+//
+// pion calls it when a peerconnection is closed, and since pion/ice v4.0.11
+// also when it creates the ICE agent. At that point the connection holds the
+// STUN requests that made us create it, and the agent hasn't asked for it with
+// GetConn yet. Removing it would drop those requests, and the dialer would
+// only be answered on its next round of checks. So a connection that no agent
+// has taken yet is kept.
 func (mux *UDPMux) RemoveConnByUfrag(localUfrag string) {
+	mux.removeConn(localUfrag, true)
+}
+
+// Remove removes the connection associated with the local (server) ufrag,
+// whether or not an ICE agent has taken it. Use it to drop a candidate
+// returned by Accept.
+func (mux *UDPMux) Remove(localUfrag string) {
+	mux.removeConn(localUfrag, false)
+}
+
+func (mux *UDPMux) removeConn(localUfrag string, onlyClaimed bool) {
 	mux.mx.Lock()
 	defer mux.mx.Unlock()
 
 	for _, isIPv6 := range [...]bool{true, false} {
 		key := ufragConnKey{localUfrag: localUfrag, isIPv6: isIPv6}
 		if conn, ok := mux.ufragMap[key]; ok {
+			if onlyClaimed && !conn.claimed.Load() {
+				continue
+			}
 			delete(mux.ufragMap, key)
 			for _, addr := range mux.ufragAddrMap[key] {
 				delete(mux.addrMap, addr.String())
