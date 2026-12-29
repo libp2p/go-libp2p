@@ -126,7 +126,8 @@ func (a *ServerPeerIDAuth) ServeHTTPWithNextHandler(w http.ResponseWriter, r *ht
 		switch {
 		case errors.Is(err, handshake.ErrInvalidHMAC),
 			errors.Is(err, handshake.ErrExpiredChallenge),
-			errors.Is(err, handshake.ErrExpiredToken):
+			errors.Is(err, handshake.ErrExpiredToken),
+			errors.Is(err, handshake.ErrTokenHostname):
 
 			hmac.Reset()
 			hs := handshake.PeerIDAuthHandshakeServer{

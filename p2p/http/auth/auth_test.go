@@ -19,6 +19,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -112,10 +113,13 @@ func TestMutualAuth(t *testing.T) {
 			t.Run(ctc.name+"+"+stc.name, func(t *testing.T) {
 				ts, server := stc.serverGen(t)
 				client := ts.Client()
-				roundTripper := instrumentedRoundTripper{client.Transport, 0}
+				roundTripper := instrumentedRoundTripper{RoundTripper: client.Transport}
 				client.Transport = &roundTripper
 				requestsSent := func() int {
-					defer func() { roundTripper.timesRoundtripped = 0 }()
+					defer func() {
+						roundTripper.timesRoundtripped = 0
+						roundTripper.sentAuth = nil
+					}()
 					return roundTripper.timesRoundtripped
 				}
 
@@ -137,7 +141,7 @@ func TestMutualAuth(t *testing.T) {
 				serverID, resp, err := clientAuth.AuthenticatedDo(client, req)
 				require.NoError(t, err)
 				require.Equal(t, expectedServerID, serverID)
-				require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+				require.True(t, clientAuth.HasToken("example.com"))
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Equal(t, 2, requestsSent())
 
@@ -146,11 +150,10 @@ func TestMutualAuth(t *testing.T) {
 				require.NoError(t, err)
 				req.Host = "example.com"
 				serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
-				require.NotEmpty(t, req.Header.Get("Authorization"))
-				require.True(t, HasAuthHeader(req))
 				require.NoError(t, err)
+				require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 				require.Equal(t, expectedServerID, serverID)
-				require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+				require.True(t, clientAuth.HasToken("example.com"))
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Equal(t, 1, requestsSent(), "should only call newRequest once since we have a token")
 
@@ -171,10 +174,10 @@ func TestMutualAuth(t *testing.T) {
 					}
 					serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
 					require.NoError(t, err)
-					require.NotEmpty(t, req.Header.Get("Authorization"))
+					require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Equal(t, expectedServerID, serverID)
-					require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+					require.True(t, clientAuth.HasToken("example.com"))
 					require.Equal(t, 3, requestsSent(), "should call newRequest 3x since our token expired")
 				})
 
@@ -195,13 +198,143 @@ func TestMutualAuth(t *testing.T) {
 					req.Host = "example.com"
 					serverID, resp, err = clientAuth.AuthenticatedDo(client, req)
 					require.NoError(t, err)
-					require.NotEmpty(t, req.Header.Get("Authorization"))
+					require.Contains(t, roundTripper.lastSentAuth(), "bearer=")
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Equal(t, expectedServerID, serverID)
-					require.NotZero(t, clientAuth.tm.tokenMap["example.com"])
+					require.True(t, clientAuth.HasToken("example.com"))
 					require.Equal(t, 3, requestsSent(), "should call have sent 3 reqs since our token expired")
 				})
 
+			})
+		}
+	}
+}
+
+// TestAuthenticateServerWithRoundTripper checks that a pinned request sends the
+// body and the cached token only to the expected server.
+func TestAuthenticateServerWithRoundTripper(t *testing.T) {
+	ed25519Key, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	rsaKey, _, err := crypto.GenerateRSAKeyPair(2048, rand.Reader)
+	require.NoError(t, err)
+	_, otherPub, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+	otherID, err := peer.IDFromPublicKey(otherPub)
+	require.NoError(t, err)
+
+	const reqBody = "for the expected server only"
+
+	for _, serverKey := range []crypto.PrivKey{ed25519Key, rsaKey} {
+		for _, useTLS := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/TLS=%t", serverKey.Type(), useTLS), func(t *testing.T) {
+				serverID, err := peer.IDFromPrivateKey(serverKey)
+				require.NoError(t, err)
+
+				var (
+					mu         sync.Mutex
+					gotAuths   []string // Authorization header of each request the server got
+					gotBodies  []string // body of each request the server got
+					gotHandled []string // body of each request that reached Next
+				)
+				auth := &ServerPeerIDAuth{
+					PrivKey:         serverKey,
+					ValidHostnameFn: func(s string) bool { return s == "example.com" },
+					TokenTTL:        time.Hour,
+					NoTLS:           !useTLS,
+					Next: func(_ peer.ID, _ http.ResponseWriter, r *http.Request) {
+						b, err := io.ReadAll(r.Body)
+						assert.NoError(t, err)
+						mu.Lock()
+						gotHandled = append(gotHandled, string(b))
+						mu.Unlock()
+					},
+				}
+				recorder := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					mu.Lock()
+					gotAuths = append(gotAuths, r.Header.Get("Authorization"))
+					gotBodies = append(gotBodies, string(b))
+					mu.Unlock()
+					r.Body = io.NopCloser(bytes.NewReader(b))
+					auth.ServeHTTP(w, r)
+				})
+				var ts *httptest.Server
+				if useTLS {
+					ts = httptest.NewTLSServer(recorder)
+				} else {
+					ts = httptest.NewServer(recorder)
+				}
+				t.Cleanup(ts.Close)
+				client := ts.Client()
+				if useTLS {
+					client.Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com"
+				}
+				newRequest := func() *http.Request {
+					req, err := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(reqBody))
+					require.NoError(t, err)
+					req.Host = "example.com"
+					return req
+				}
+				// received returns what the server got since the last call.
+				received := func() (auths, bodies, handled []string) {
+					mu.Lock()
+					defer mu.Unlock()
+					auths, bodies, handled = gotAuths, gotBodies, gotHandled
+					gotAuths, gotBodies, gotHandled = nil, nil, nil
+					return auths, bodies, handled
+				}
+
+				clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+				require.NoError(t, err)
+				clientAuth := ClientPeerIDAuth{PrivKey: clientKey, TokenTTL: time.Hour}
+
+				// The wrong server only gets the first handshake request, without the body.
+				req := newRequest()
+				body := &closeTrackingBody{Reader: req.Body}
+				req.Body = body
+				_, resp, err := clientAuth.AuthenticateServerWithRoundTripper(client.Transport, req, otherID)
+				var mismatch sec.ErrPeerIDMismatch
+				require.ErrorAs(t, err, &mismatch)
+				require.Equal(t, sec.ErrPeerIDMismatch{Expected: otherID, Actual: serverID}, mismatch)
+				require.Nil(t, resp)
+				require.True(t, body.closed.Load(), "the unsent body should be closed")
+				_, bodies, handled := received()
+				require.Equal(t, []string{""}, bodies)
+				require.Empty(t, handled)
+				require.False(t, clientAuth.HasToken("example.com"))
+
+				// The expected server gets the body once, after it authenticates.
+				id, resp, err := clientAuth.AuthenticateServerWithRoundTripper(client.Transport, newRequest(), serverID)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, serverID, id)
+				_, bodies, handled = received()
+				require.Equal(t, []string{"", reqBody}, bodies)
+				require.Equal(t, []string{reqBody}, handled)
+				require.True(t, clientAuth.HasToken("example.com"))
+
+				// With a token cached, a pinned request still runs the handshake
+				// and doesn't send the token.
+				key, _ := tokenKeyFor(client.Transport, newRequest())
+				token := clientAuth.tm.tokenMap[key].token
+				require.NotEmpty(t, token)
+				id, resp, err = clientAuth.AuthenticateServerWithRoundTripper(client.Transport, newRequest(), serverID)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, serverID, id)
+				auths, bodies, handled := received()
+				require.NotContains(t, auths, token)
+				require.Equal(t, []string{"", reqBody}, bodies)
+				require.Equal(t, []string{reqBody}, handled)
+
+				// Unpinned requests still use the cached token.
+				_, resp, err = clientAuth.AuthenticatedDo(client, newRequest())
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				auths, _, handled = received()
+				require.Equal(t, []string{clientAuth.tm.tokenMap[key].token}, auths)
+				require.Equal(t, []string{reqBody}, handled)
 			})
 		}
 	}
@@ -235,14 +368,36 @@ func TestBodyNotSentDuringRedirect(t *testing.T) {
 	require.ErrorContains(t, err, "signature not set") // server doesn't actually handshake
 }
 
+type closeTrackingBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
 type instrumentedRoundTripper struct {
 	http.RoundTripper
 	timesRoundtripped int
+	// sentAuth is the Authorization header of each request sent.
+	sentAuth []string
 }
 
 func (irt *instrumentedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	irt.timesRoundtripped++
+	irt.sentAuth = append(irt.sentAuth, req.Header.Get("Authorization"))
 	return irt.RoundTripper.RoundTrip(req)
+}
+
+// lastSentAuth returns the Authorization header of the most recent request
+// sent, or "" if none was sent.
+func (irt *instrumentedRoundTripper) lastSentAuth() string {
+	if len(irt.sentAuth) == 0 {
+		return ""
+	}
+	return irt.sentAuth[len(irt.sentAuth)-1]
 }
 
 func (irt *instrumentedRoundTripper) TLSClientConfig() *tls.Config {

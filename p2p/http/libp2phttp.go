@@ -199,6 +199,8 @@ type Host struct {
 
 	// peerMetadata is an LRU cache of a peer's well-known protocol map.
 	peerMetadata *lru.Cache[peer.ID, PeerMeta]
+	// createPeerMetadata is used to lazily create peerMetadata in a thread-safe way.
+	createPeerMetadata sync.Once
 	// createHTTPTransport is used to lazily create the httpTransport in a thread-safe way.
 	createHTTPTransport sync.Once
 	// createDefaultClientRoundTripper is used to lazily create the default
@@ -221,6 +223,12 @@ func newPeerMetadataCache() *lru.Cache[peer.ID, PeerMeta] {
 		panic(err)
 	}
 	return peerMetadata
+}
+
+func (h *Host) peerMetadataInit() {
+	h.createPeerMetadata.Do(func() {
+		h.peerMetadata = newPeerMetadataCache()
+	})
 }
 
 func (h *Host) httpTransportInit() {
@@ -482,6 +490,18 @@ func (s *streamReadCloser) Close() error {
 	return s.ReadCloser.Close()
 }
 
+// streamPeerIDAuthScheme is the token-key scheme reported by stream round
+// trippers. A token bound to a peer reached over a stream can't collide with one
+// keyed from a request URL: even a URL with this scheme gives a host:port
+// target, while a stream round tripper's target is a bare peer ID.
+const streamPeerIDAuthScheme = "libp2p-stream"
+
+// PeerIDAuthEndpoint reports the peer every request goes to, since this round
+// tripper ignores the host in the URL.
+func (rt *streamRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return streamPeerIDAuthScheme, rt.server.String(), ""
+}
+
 func (rt *streamRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	ctx := context.Background()
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(WellKnownRequestTimeout))
@@ -636,20 +656,26 @@ type roundTripperForSpecificServer struct {
 	targetServerAddr string
 	sni              string
 	scheme           string
+	cachedProtosMu   sync.Mutex
 	cachedProtos     PeerMeta
 }
 
 func (rt *roundTripperForSpecificServer) GetPeerMetadata() (PeerMeta, error) {
 	// Do we already have the peer's protocol mapping?
-	if rt.cachedProtos != nil {
-		return rt.cachedProtos, nil
+	rt.cachedProtosMu.Lock()
+	cached := rt.cachedProtos
+	rt.cachedProtosMu.Unlock()
+	if cached != nil {
+		return cached, nil
 	}
 
 	// if the underlying roundtripper implements GetPeerMetadata, use that
 	if g, ok := rt.RoundTripper.(PeerMetadataGetter); ok {
 		wk, err := g.GetPeerMetadata()
 		if err == nil {
+			rt.cachedProtosMu.Lock()
 			rt.cachedProtos = wk
+			rt.cachedProtosMu.Unlock()
 			return wk, nil
 		}
 	}
@@ -659,7 +685,9 @@ func (rt *roundTripperForSpecificServer) GetPeerMetadata() (PeerMeta, error) {
 	defer cancel()
 	wk, err := rt.httpHost.getAndStorePeerMetadata(ctx, rt, rt.server)
 	if err == nil {
+		rt.cachedProtosMu.Lock()
 		rt.cachedProtos = wk
+		rt.cachedProtosMu.Unlock()
 		return wk, nil
 	}
 	return wk, err
@@ -674,6 +702,23 @@ func (rt *roundTripperForSpecificServer) RoundTrip(r *http.Request) (*http.Respo
 	r.URL.Host = rt.targetServerAddr
 	r.Host = rt.sni
 	return rt.RoundTripper.RoundTrip(r)
+}
+
+// PeerIDAuthEndpoint reports where every request goes, so that peer ID auth
+// tokens are only reused with this endpoint.
+func (rt *roundTripperForSpecificServer) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.targetServerAddr, rt.sni
+}
+
+// knownEndpointRoundTripper tells peer ID auth which endpoint a multiaddr request
+// goes to, since its TLS server name can differ from the URL host.
+type knownEndpointRoundTripper struct {
+	http.RoundTripper
+	scheme, target, sni string
+}
+
+func (rt knownEndpointRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	return rt.scheme, rt.target, rt.sni
 }
 
 func (rt *roundTripperForSpecificServer) CloseIdleConnections() {
@@ -708,6 +753,19 @@ func (rt *namespacedRoundTripper) GetPeerMetadata() (PeerMeta, error) {
 	return nil, fmt.Errorf("can not get peer protocol map. Inner roundtripper does not implement GetPeerMetadata")
 }
 
+// PeerIDAuthEndpoint reports the endpoint of the wrapped round tripper. It is
+// empty if that is unknown, so peer ID auth tokens are not reused.
+// Falling back to req.URL would let a token be reused with an endpoint that only
+// shares the URL host, so without one every request runs a fresh handshake.
+func (rt *namespacedRoundTripper) PeerIDAuthEndpoint() (scheme, target, tlsServerName string) {
+	if e, ok := rt.RoundTripper.(interface {
+		PeerIDAuthEndpoint() (string, string, string)
+	}); ok {
+		return e.PeerIDAuthEndpoint()
+	}
+	return "", "", ""
+}
+
 // RoundTrip implements http.RoundTripper.
 func (rt *namespacedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !strings.HasPrefix(r.URL.Path, rt.protocolPrefix) {
@@ -735,11 +793,10 @@ func (h *Host) NamespaceRoundTripper(roundtripper http.RoundTripper, p protocol.
 		return &namespacedRoundTripper{}, fmt.Errorf("no protocol %s for server %s", p, server)
 	}
 
-	path := v.Path
-	if path[len(path)-1] == '/' {
-		// Trim the trailing slash, since it's common to make requests starting with a leading forward slash for the path
-		path = path[:len(path)-1]
-	}
+	// Trim the trailing slash, since it's common to make requests starting
+	// with a leading forward slash for the path. v.Path comes from the server
+	// and may be empty, which, like "/", means the root.
+	path := strings.TrimSuffix(v.Path, "/")
 
 	u, err := url.Parse(path)
 	if err != nil {
@@ -794,7 +851,13 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 		if r.Host == "" {
 			r.Host = r.URL.Host
 		}
-		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasToken(r.Host) {
+		// Only reuse a token obtained from this exact endpoint. Gating on the
+		// hostname alone would, once any token for the host existed, run a
+		// handshake for every http(s) request to it, which fails against an
+		// endpoint that doesn't speak peer ID auth (e.g. a public page on the
+		// same server). A request without a token for its endpoint is sent
+		// unauthenticated.
+		if h.ClientPeerIDAuth != nil && h.ClientPeerIDAuth.HasTokenForRequest(h.DefaultClientRoundTripper, r) {
 			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(h.DefaultClientRoundTripper, r)
 			if err != nil {
 				return nil, err
@@ -857,11 +920,17 @@ func (h *Host) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 
 			if r.Host == "" {
-				// Missing a host header. Default to what we parsed earlier
+				// Missing a host header. Over TLS, default to the server name, as
+				// NewConstrainedRoundTripper does: a peer ID auth server only
+				// accepts a Host equal to it.
 				r.Host = u.Host
+				if parsed.useHTTPS {
+					r.Host = parsed.sni
+				}
 			}
 
-			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateWithRoundTripper(rt, r)
+			authRT := knownEndpointRoundTripper{RoundTripper: rt, scheme: scheme, target: u.Host, sni: parsed.sni}
+			serverID, resp, err := h.ClientPeerIDAuth.AuthenticateServerWithRoundTripper(authRT, r, parsed.peer)
 			if err != nil {
 				return nil, err
 			}
@@ -1083,9 +1152,7 @@ func normalizeHTTPMultiaddr(addr ma.Multiaddr) (ma.Multiaddr, bool) {
 // returns it. Will only store the peer's protocol mapping if the server ID is
 // provided.
 func (h *Host) getAndStorePeerMetadata(ctx context.Context, roundtripper http.RoundTripper, server peer.ID) (PeerMeta, error) {
-	if h.peerMetadata == nil {
-		h.peerMetadata = newPeerMetadataCache()
-	}
+	h.peerMetadataInit()
 	if meta, ok := h.peerMetadata.Get(server); server != "" && ok {
 		return meta, nil
 	}
@@ -1176,18 +1243,14 @@ func requestPeerMeta(ctx context.Context, roundtripper http.RoundTripper, wellKn
 // SetPeerMetadata adds a peer's protocol metadata to the http host. Useful if
 // you have out-of-band knowledge of a peer's protocol mapping.
 func (h *Host) SetPeerMetadata(server peer.ID, meta PeerMeta) {
-	if h.peerMetadata == nil {
-		h.peerMetadata = newPeerMetadataCache()
-	}
+	h.peerMetadataInit()
 	h.peerMetadata.Add(server, meta)
 }
 
 // AddPeerMetadata merges the given peer's protocol metadata to the http host. Useful if
 // you have out-of-band knowledge of a peer's protocol mapping.
 func (h *Host) AddPeerMetadata(server peer.ID, meta PeerMeta) {
-	if h.peerMetadata == nil {
-		h.peerMetadata = newPeerMetadataCache()
-	}
+	h.peerMetadataInit()
 	origMeta, ok := h.peerMetadata.Get(server)
 	if !ok {
 		h.peerMetadata.Add(server, meta)
@@ -1199,17 +1262,13 @@ func (h *Host) AddPeerMetadata(server peer.ID, meta PeerMeta) {
 
 // GetPeerMetadata gets a peer's cached protocol metadata from the http host.
 func (h *Host) GetPeerMetadata(server peer.ID) (PeerMeta, bool) {
-	if h.peerMetadata == nil {
-		return nil, false
-	}
+	h.peerMetadataInit()
 	return h.peerMetadata.Get(server)
 }
 
 // RemovePeerMetadata removes a peer's protocol metadata from the http host
 func (h *Host) RemovePeerMetadata(server peer.ID) {
-	if h.peerMetadata == nil {
-		return
-	}
+	h.peerMetadataInit()
 	h.peerMetadata.Remove(server)
 }
 
