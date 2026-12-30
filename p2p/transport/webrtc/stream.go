@@ -1,6 +1,7 @@
 package libp2pwebrtc
 
 import (
+	"bufio"
 	"errors"
 	"os"
 	"sync"
@@ -38,6 +39,10 @@ const (
 	// maxFINACKWait is the maximum amount of time a stream will wait to read
 	// FIN_ACK before closing the data channel
 	maxFINACKWait = 10 * time.Second
+
+	// maxReadBufferSize is the read buffer of a stream: the largest data channel message a peer
+	// following the spec sends (16 KB), with room for one that counts its length prefix on top.
+	maxReadBufferSize = 17 << 10
 
 	// maxReceiveMessageSize is the maximum message size of the Protobuf message we receive.
 	maxReceiveMessageSize = 256<<10 + 1<<10 // 1kB buffer
@@ -108,7 +113,9 @@ func newStream(
 	onDone func(),
 ) *stream {
 	s := &stream{
-		reader:             pbio.NewDelimitedReader(rwc, maxReceiveMessageSize),
+		// A data channel is message oriented: each read needs room for a whole message. The buffer given to
+		// NewDelimitedReader by default is 4 KiB, and a peer may send up to 16 KB in one message.
+		reader:             pbio.NewDelimitedReader(bufio.NewReaderSize(rwc, maxReadBufferSize), maxReceiveMessageSize),
 		writer:             pbio.NewDelimitedWriter(rwc),
 		writeStateChanged:  make(chan struct{}, 1),
 		id:                 *channel.ID(),
