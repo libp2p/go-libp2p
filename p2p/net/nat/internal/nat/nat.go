@@ -185,3 +185,33 @@ func getDefaultGateway() (net.IP, error) {
 	_, ip, _, err := router.Route(net.IPv4zero)
 	return ip, err
 }
+
+func getInternalAddress(deviceAddr net.IP) (net.IP, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	return findInternalAddress(deviceAddr, ifaces, (*net.Interface).Addrs)
+}
+
+func findInternalAddress(deviceAddr net.IP, ifaces []net.Interface, interfaceAddrs func(*net.Interface) ([]net.Addr, error)) (net.IP, error) {
+	var firstErr error
+	for i := range ifaces {
+		addrs, err := interfaceAddrs(&ifaces[i])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, addr := range addrs {
+			if ipnet, ok := addr.(*net.IPNet); ok && ipnet.Contains(deviceAddr) {
+				return ipnet.IP, nil
+			}
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, ErrNoInternalAddress
+}

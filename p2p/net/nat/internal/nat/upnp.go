@@ -228,29 +228,7 @@ func (u *upnp_NAT) GetInternalAddress() (net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			return nil, err
-		}
-
-		for _, addr := range addrs {
-			switch x := addr.(type) {
-			case *net.IPNet:
-				if x.Contains(devAddr) {
-					return x.IP, nil
-				}
-			}
-		}
-	}
-
-	return nil, ErrNoInternalAddress
+	return getInternalAddress(devAddr)
 }
 
 func (n *upnp_NAT) Type() string { return n.typ }
