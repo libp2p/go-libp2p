@@ -355,3 +355,56 @@ func TestDelayRankerOtherTransportDelay(t *testing.T) {
 		})
 	}
 }
+
+func TestScoreOrdering(t *testing.T) {
+	const relay = "/p2p/12D3KooWGQmdpzHXCqLno4mMxWXKNFQHASBeF99gTm2JR8Vu5Bdc/p2p-circuit"
+	// The exact values matter: score packs the port into the low bits and the
+	// transport and IP version into the high bits, and the sort depends on both.
+	for _, tc := range []struct {
+		addr string
+		want int
+	}{
+		{"/ip6/2001:db8::1/udp/4001/quic-v1", 4001},
+		{"/ip4/1.2.3.4/udp/4001/quic-v1", 1<<18 + 4001},
+		{"/ip6/2001:db8::1/udp/4001/quic", 1<<17 + 4001},
+		{"/ip4/1.2.3.4/udp/4001/quic", 1<<18 + 1<<17 + 4001},
+		{"/ip6/2001:db8::1/udp/4001/quic-v1/webtransport", 1<<19 + 4001},
+		{"/ip4/1.2.3.4/udp/4001/quic-v1/webtransport", 1<<19 + 1<<18 + 4001},
+		{"/ip6/2001:db8::1/tcp/4001", 1<<20 + 4001},
+		{"/ip4/1.2.3.4/tcp/4001", 1<<20 + 1<<18 + 4001},
+		{"/ip4/1.2.3.4/udp/4001/webrtc-direct", 1 << 21},
+		{"/unix/tmp/sock", 1 << 30},
+		// A relay address can carry the destination's address after /p2p-circuit.
+		// The port that counts is the first one, the relay's.
+		{"/ip6/2001:db8::1/tcp/4001" + relay + "/ip4/5.6.7.8/tcp/1", 1<<20 + 1<<18 + 4001},
+		{"/ip6/2001:db8::1/udp/4001/quic" + relay + "/ip6/2001:db8::2/udp/1/quic-v1", 1<<17 + 4001},
+		{"/ip6/2001:db8::1/udp/4001/quic-v1" + relay + "/ip6/2001:db8::2/tcp/1", 4001},
+		{"/ip6/2001:db8::1/tcp/4001" + relay + "/ip6/2001:db8::2/udp/1/webrtc-direct", 1<<20 + 4001},
+	} {
+		if got := score(ma.StringCast(tc.addr)); got != tc.want {
+			t.Errorf("score(%s) = %d, want %d", tc.addr, got, tc.want)
+		}
+	}
+
+	// Lower is better. This is the order documented on score: QUIC before
+	// WebTransport before TCP, IPv6 before IPv4, and low ports before high ones.
+	ordered := []string{
+		"/ip6/2001:db8::1/udp/1/quic-v1",
+		"/ip6/2001:db8::1/udp/4001/quic-v1",
+		"/ip6/2001:db8::1/udp/1/quic",
+		"/ip4/1.2.3.4/udp/1/quic-v1",
+		"/ip4/1.2.3.4/udp/1/quic",
+		"/ip6/2001:db8::1/udp/1/quic-v1/webtransport",
+		"/ip4/1.2.3.4/udp/1/quic-v1/webtransport",
+		"/ip6/2001:db8::1/tcp/1",
+		"/ip4/1.2.3.4/tcp/1",
+		"/ip4/1.2.3.4/udp/1/webrtc-direct",
+		"/unix/tmp/sock",
+	}
+	for i := 1; i < len(ordered); i++ {
+		prev, curr := score(ma.StringCast(ordered[i-1])), score(ma.StringCast(ordered[i]))
+		if prev >= curr {
+			t.Errorf("expected %s (%d) to rank before %s (%d)", ordered[i-1], prev, ordered[i], curr)
+		}
+	}
+}
