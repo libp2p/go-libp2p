@@ -28,8 +28,12 @@ type Resources struct {
 	// MaxReservationsPerIP is the maximum number of reservations originating from the same
 	// IP address; default is 8.
 	MaxReservationsPerIP int
-	// MaxReservationsPerASN is the maximum number of reservations origination from the same
-	// ASN; default is 32
+	// MaxReservationsPerASN is the maximum number of reservations originating from the same
+	// ASN; default is 32.
+	//
+	// This limit is only enforced for IPv6 addresses that map to a known ASN: the ASN
+	// lookup has no IPv4 data. Reservations from IPv4 addresses (and from IPv6 addresses
+	// without a known ASN) are only bounded by MaxReservationsPerIP and MaxReservations.
 	MaxReservationsPerASN int
 }
 
