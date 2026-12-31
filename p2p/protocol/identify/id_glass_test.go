@@ -3,9 +3,11 @@ package identify
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
@@ -86,6 +88,86 @@ func TestFastDisconnect(t *testing.T) {
 	}
 	// double-check to make sure we didn't actually timeout somewhere.
 	require.NoError(t, ctx.Err())
+}
+
+func TestIdentifyIsRetriedAfterAFailure(t *testing.T) {
+	h1 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h1.Close()
+	h2 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h2.Close()
+
+	ids1, err := NewIDService(h1)
+	require.NoError(t, err)
+	defer ids1.Close()
+	ids1.Start()
+	// Only an identify request can tell h1 about h2.
+	h1.RemoveStreamHandler(IDPush)
+
+	ids2, err := NewIDService(h2)
+	require.NoError(t, err)
+	defer ids2.Close()
+	ids2.Start()
+
+	// h2 fails the first identify request and answers the next ones.
+	var requests atomic.Int32
+	h2.SetStreamHandler(ID, func(s network.Stream) {
+		if requests.Add(1) == 1 {
+			s.Reset()
+			return
+		}
+		ids2.handleIdentifyRequest(s)
+	})
+
+	failed, err := h1.EventBus().Subscribe(new(event.EvtPeerIdentificationFailed))
+	require.NoError(t, err)
+	defer failed.Close()
+
+	require.NoError(t, h1.Connect(t.Context(), peer.AddrInfo{ID: h2.ID(), Addrs: h2.Addrs()[:1]}))
+	select {
+	case <-failed.Out():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first identify request did not fail")
+	}
+
+	conns := h1.Network().ConnsToPeer(h2.ID())
+	require.Len(t, conns, 1)
+	ids1.IdentifyConn(conns[0])
+
+	protos, err := h1.Peerstore().SupportsProtocols(h2.ID(), ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, protos, "the peer was not identified after its first identify failed")
+}
+
+func TestIdentifyRetriesAreBounded(t *testing.T) {
+	h1 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h1.Close()
+	h2 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h2.Close()
+
+	ids1, err := NewIDService(h1)
+	require.NoError(t, err)
+	defer ids1.Close()
+	ids1.Start()
+
+	ids2, err := NewIDService(h2)
+	require.NoError(t, err)
+	defer ids2.Close()
+	ids2.Start()
+
+	// h2 fails every identify request.
+	var requests atomic.Int32
+	h2.SetStreamHandler(ID, func(s network.Stream) {
+		requests.Add(1)
+		s.Reset()
+	})
+
+	require.NoError(t, h1.Connect(t.Context(), peer.AddrInfo{ID: h2.ID(), Addrs: h2.Addrs()[:1]}))
+	conns := h1.Network().ConnsToPeer(h2.ID())
+	require.Len(t, conns, 1)
+	for range 2 * maxIdentifyAttempts {
+		ids1.IdentifyConn(conns[0])
+	}
+	require.Equal(t, int32(maxIdentifyAttempts), requests.Load())
 }
 
 func TestWrongSignedPeerRecord(t *testing.T) {

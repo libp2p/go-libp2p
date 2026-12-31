@@ -50,6 +50,9 @@ const (
 	maxOwnIdentifyMsgSize = 4 * 1024 // smaller than what we accept. This is 4k to be compatible with rust-libp2p
 	maxMessages           = 10
 	maxPushConcurrency    = 32
+	// maxIdentifyAttempts bounds the identify requests made on one connection.
+	// A failed request is retried by the next IdentifyWait until this is reached.
+	maxIdentifyAttempts = 3
 	// number of addresses to keep for peers we have disconnected from for peerstore.RecentlyConnectedTTL time
 	// This number can be small as we already filter peer addresses based on whether the peer is connected to us over
 	// localhost, private IP or public IP address
@@ -112,11 +115,12 @@ type IDService interface {
 	// IdentifyConn synchronously triggers an identify request on the connection and
 	// waits for it to complete. If the connection is being identified by another
 	// caller, this call will wait. If the connection has already been identified,
-	// it will return immediately.
+	// it will return immediately. If the last identify on the connection failed,
+	// a new one is started, up to a small number of attempts per connection.
 	IdentifyConn(network.Conn)
 	// IdentifyWait triggers an identify (if the connection has not already been
-	// identified) and returns a channel that is closed when the identify protocol
-	// completes.
+	// identified, or if the last identify on it failed) and returns a channel
+	// that is closed when the identify protocol completes or fails.
 	IdentifyWait(network.Conn) <-chan struct{}
 	Start()
 	io.Closer
@@ -131,9 +135,14 @@ const (
 )
 
 type entry struct {
-	// The IdentifyWaitChan is created when IdentifyWait is called for the first time.
-	// IdentifyWait closes this channel when the Identify request completes, or when it fails.
+	// The IdentifyWaitChan is created when IdentifyWait starts an Identify request.
+	// It is closed when that request completes, or when it fails.
 	IdentifyWaitChan chan struct{}
+	// IdentifyFailed is set when the last Identify request failed, so that the
+	// next IdentifyWait starts a new one.
+	IdentifyFailed bool
+	// IdentifyAttempts counts the Identify requests started on this connection.
+	IdentifyAttempts int
 
 	// PushSupport saves our knowledge about the peer's support of the Identify Push protocol.
 	// Before the identify request returns, we don't know yet if the peer supports Identify Push.
@@ -396,25 +405,38 @@ func (ids *idService) IdentifyWait(c network.Conn) <-chan struct{} {
 	}
 
 	if e.IdentifyWaitChan != nil {
-		return e.IdentifyWaitChan
+		retry := e.IdentifyFailed && e.IdentifyAttempts < maxIdentifyAttempts && !c.IsClosed()
+		if !retry {
+			return e.IdentifyWaitChan
+		}
 	}
-	// First call to IdentifyWait for this connection. Create the channel.
-	e.IdentifyWaitChan = make(chan struct{})
+	// First call to IdentifyWait for this connection, or the last request failed.
+	// Create a new channel.
+	wait := make(chan struct{})
+	e.IdentifyWaitChan = wait
+	e.IdentifyFailed = false
+	e.IdentifyAttempts++
 	ids.conns[c] = e
 
 	// Spawn an identify. The connection may actually be closed
 	// already, but that doesn't really matter. We'll fail to open a
 	// stream then forget the connection.
 	go func() {
-		defer close(e.IdentifyWaitChan)
+		defer close(wait)
 		if err := ids.identifyConn(c); err != nil {
 			log.Warn("failed to identify peer", "peer", c.RemotePeer(), "error", err)
+			ids.connsMu.Lock()
+			if e, ok := ids.conns[c]; ok && e.IdentifyWaitChan == wait {
+				e.IdentifyFailed = true
+				ids.conns[c] = e
+			}
+			ids.connsMu.Unlock()
 			ids.emitters.evtPeerIdentificationFailed.Emit(event.EvtPeerIdentificationFailed{Peer: c.RemotePeer(), Reason: err})
 			return
 		}
 	}()
 
-	return e.IdentifyWaitChan
+	return wait
 }
 
 // newStreamAndNegotiate opens a new stream on the given connection and negotiates the given protocol.
