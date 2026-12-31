@@ -221,6 +221,8 @@ func (r StatsTraceReporter) ReportSystemLimits(limiter Limiter) {
 	reportLimit("transient", "streams_outbound", int64(transientLimits.GetStreamLimit(network.DirOutbound)))
 }
 
+// ConsumeEvent must not read evt.Time or evt.Scope: they are left empty when
+// this is the only consumer of trace events.
 func (r StatsTraceReporter) ConsumeEvent(evt TraceEvt) {
 	tags := metricshelper.GetStringSlice()
 	defer metricshelper.PutStringSlice(tags)
