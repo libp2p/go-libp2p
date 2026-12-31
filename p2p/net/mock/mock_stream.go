@@ -61,7 +61,7 @@ func newStream(w *io.PipeWriter, r *io.PipeReader, dir network.Direction) *strea
 		close:     make(chan struct{}, 1),
 		closed:    make(chan struct{}),
 		toDeliver: make(chan *transportObject),
-		stat:      network.Stats{Direction: dir},
+		stat:      network.Stats{Direction: dir, Opened: time.Now()},
 	}
 
 	go s.transport()

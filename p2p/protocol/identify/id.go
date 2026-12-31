@@ -174,6 +174,11 @@ type idService struct {
 
 	addrMu sync.Mutex
 
+	// protocolsMu serializes updates of peers' protocols, and guards protocolsUpdated:
+	// when an identify message from each connected peer was last consumed.
+	protocolsMu      sync.Mutex
+	protocolsUpdated map[peer.ID]time.Time
+
 	emitters struct {
 		evtPeerProtocolsUpdated        event.Emitter
 		evtPeerIdentificationCompleted event.Emitter
@@ -211,6 +216,7 @@ func NewIDService(h host.Host, opts ...Option) (*idService, error) {
 		ctx:                     ctx,
 		ctxCancel:               cancel,
 		conns:                   make(map[network.Conn]entry),
+		protocolsUpdated:        make(map[peer.ID]time.Time),
 		disableSignedPeerRecord: cfg.disableSignedPeerRecord,
 		setupCompleted:          make(chan struct{}),
 		metricsTracer:           cfg.metricsTracer,
@@ -540,7 +546,7 @@ func (ids *idService) handleIdentifyResponse(s network.Stream, isPush bool) erro
 
 	log.Debug("received identify message", "protocol", s.Protocol(), "remote_peer", c.RemotePeer(), "remote_multiaddr", c.RemoteMultiaddr())
 
-	ids.consumeMessage(mes, c, isPush)
+	ids.consumeMessage(mes, c, isPush, s.Stat().Opened)
 
 	if ids.metricsTracer != nil {
 		ids.metricsTracer.IdentifyReceived(isPush, len(mes.Protocols), len(mes.ListenAddrs))
@@ -727,10 +733,10 @@ func diff(a, b []protocol.ID) (added, removed []protocol.ID) {
 	return
 }
 
-func (ids *idService) consumeMessage(mes *pb.Identify, c network.Conn, isPush bool) {
+// consumeMessage applies an identify message received on a stream opened at opened.
+func (ids *idService) consumeMessage(mes *pb.Identify, c network.Conn, isPush bool, opened time.Time) {
 	p := c.RemotePeer()
 
-	supported, _ := ids.Host.Peerstore().GetProtocols(p)
 	mesProtocols := protocol.ConvertFromStrings(mes.Protocols)
 	if len(mesProtocols) > maxPeerProtocols {
 		log.Debug("peer advertises too many protocols, truncating",
@@ -738,14 +744,43 @@ func (ids *idService) consumeMessage(mes *pb.Identify, c network.Conn, isPush bo
 		clear(mesProtocols[maxPeerProtocols:])
 		mesProtocols = mesProtocols[:maxPeerProtocols]
 	}
+
+	// Each identify message arrives on its own stream, and messages are consumed
+	// concurrently, so one the peer sent first can be consumed last. The peer builds a
+	// message only after the stream it is sent on is open, so a message whose stream
+	// was opened after the previous message was consumed is the newer one. Otherwise
+	// their order is unknown, and if this message changed the peer's protocols we
+	// identify the peer again.
+	ids.protocolsMu.Lock()
+	supported, _ := ids.Host.Peerstore().GetProtocols(p)
 	added, removed := diff(supported, mesProtocols)
 	ids.Host.Peerstore().SetProtocols(p, mesProtocols...)
-	if isPush {
+	last, seen := ids.protocolsUpdated[p]
+	changed := len(added) > 0 || len(removed) > 0
+	unordered := seen && changed && !last.Before(opened)
+	switch ids.Host.Network().Connectedness(p) {
+	case network.Connected, network.Limited:
+		ids.protocolsUpdated[p] = time.Now()
+	}
+	ids.protocolsMu.Unlock()
+
+	if isPush || (seen && changed) {
 		ids.emitters.evtPeerProtocolsUpdated.Emit(event.EvtPeerProtocolsUpdated{
 			Peer:    p,
 			Added:   added,
 			Removed: removed,
 		})
+	}
+	if unordered {
+		go func() {
+			conn := c
+			if conns := ids.Host.Network().ConnsToPeer(p); conn.IsClosed() && len(conns) > 0 {
+				conn = conns[0]
+			}
+			if err := ids.identifyConn(conn); err != nil {
+				log.Debug("failed to identify peer again", "peer", p, "error", err)
+			}
+		}()
 	}
 
 	obsAddr, err := ma.NewMultiaddrBytes(mes.GetObservedAddr())
@@ -1047,6 +1082,14 @@ func (nn *netNotifiee) Disconnected(_ network.Network, c network.Conn) {
 	ids.connsMu.Lock()
 	delete(ids.conns, c)
 	ids.connsMu.Unlock()
+
+	ids.protocolsMu.Lock()
+	switch ids.Host.Network().Connectedness(c.RemotePeer()) {
+	case network.Connected, network.Limited:
+	default:
+		delete(ids.protocolsUpdated, c.RemotePeer())
+	}
+	ids.protocolsMu.Unlock()
 
 	// Last disconnect.
 	// Undo the setting of addresses to peer.ConnectedAddrTTL we did

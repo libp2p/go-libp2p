@@ -3,12 +3,15 @@ package identify
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	recordPb "github.com/libp2p/go-libp2p/core/record/pb"
 	blhost "github.com/libp2p/go-libp2p/p2p/host/blank"
 	swarmt "github.com/libp2p/go-libp2p/p2p/net/swarm/testing"
@@ -205,4 +208,66 @@ func TestIncomingAddrFilter(t *testing.T) {
 			require.ElementsMatch(t, tc.output, got, "%s\n%s", tc.output, got)
 		})
 	}
+}
+
+// A push sent before another can be consumed after it. The older message must not
+// leave the peer listed without a protocol it serves.
+func TestOlderMessageConsumedLastDoesNotStick(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	h1 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h1.Close()
+	ids1, err := NewIDService(h1)
+	require.NoError(t, err)
+	ids1.Start()
+	defer ids1.Close()
+
+	h2 := blhost.NewBlankHost(swarmt.GenSwarm(t))
+	defer h2.Close()
+	ids2, err := NewIDService(h2)
+	require.NoError(t, err)
+	ids2.Start()
+	defer ids2.Close()
+
+	require.NoError(t, h1.Connect(ctx, peer.AddrInfo{ID: h2.ID(), Addrs: h2.Addrs()}))
+	<-ids1.IdentifyWait(h1.Network().ConnsToPeer(h2.ID())[0])
+	c := h2.Network().ConnsToPeer(h1.ID())[0]
+
+	ids2.currentSnapshot.Lock()
+	older := ids2.currentSnapshot.snapshot
+	ids2.currentSnapshot.Unlock()
+
+	// h2 opens a push with its current snapshot but has not written it yet.
+	s, err := newStreamAndNegotiate(ctx, c, IDPush, time.Second)
+	require.NoError(t, err)
+
+	// h2 starts serving a protocol, and pushes that to h1.
+	const late = protocol.ID("/late/1.0.0")
+	h2.SetStreamHandler(late, func(s network.Stream) { s.Close() })
+	require.Eventually(t, func() bool {
+		sup, _ := h1.Peerstore().SupportsProtocols(h2.ID(), late)
+		return len(sup) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	sub, err := h1.EventBus().Subscribe(new(event.EvtPeerIdentificationCompleted))
+	require.NoError(t, err)
+	defer sub.Close()
+
+	// The older push lands last.
+	require.NoError(t, ids2.writeChunkedIdentifyMsg(s, ids2.createBaseIdentifyResponse(c, &older)))
+	require.NoError(t, s.Close())
+	for consumed := false; !consumed; {
+		select {
+		case e := <-sub.Out():
+			consumed = !slices.Contains(e.(event.EvtPeerIdentificationCompleted).Protocols, late)
+		case <-ctx.Done():
+			t.Fatal("older push not consumed")
+		}
+	}
+
+	require.Eventually(t, func() bool {
+		sup, _ := h1.Peerstore().SupportsProtocols(h2.ID(), late)
+		return len(sup) == 1
+	}, 5*time.Second, 10*time.Millisecond, "h1 lists h2 without a protocol h2 serves")
 }
