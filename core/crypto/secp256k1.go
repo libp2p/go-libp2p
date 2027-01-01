@@ -122,6 +122,12 @@ func (k *Secp256k1PublicKey) Verify(data []byte, sigStr []byte) (success bool, e
 		return false, err
 	}
 
+	// Require a canonical low-s signature (BIP-62), as other libp2p implementations do.
+	s := sig.S()
+	if s.IsOverHalfOrder() {
+		return false, fmt.Errorf("secp256k1 signature is not canonical: s is greater than half the group order")
+	}
+
 	hash := sha256.Sum256(data)
 	return sig.Verify(hash[:], (*secp256k1.PublicKey)(k)), nil
 }

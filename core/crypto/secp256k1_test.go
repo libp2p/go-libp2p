@@ -2,7 +2,11 @@ package crypto
 
 import (
 	"crypto/rand"
+	"encoding/asn1"
+	"math/big"
 	"testing"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 func TestSecp256k1BasicSignAndVerify(t *testing.T) {
@@ -93,4 +97,43 @@ func TestSecp256k1MarshalLoop(t *testing.T) {
 		t.Fatal("keys are not equal")
 	}
 
+}
+
+func TestSecp256k1RejectHighS(t *testing.T) {
+	priv, pub, err := GenerateSecp256k1Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := []byte("some data")
+	lowSig, err := priv.Sign(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := pub.Verify(data, lowSig)
+	if err != nil || !ok {
+		t.Fatalf("low-s signature didn't verify: %v", err)
+	}
+
+	// Replace s by n - s: the twin signature is valid ECDSA but not canonical.
+	parsed, err := ecdsa.ParseDERSignature(lowSig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, s := parsed.R(), parsed.S()
+	s.Negate()
+	rBytes, sBytes := r.Bytes(), s.Bytes()
+	highSig, err := asn1.Marshal(struct{ R, S *big.Int }{
+		new(big.Int).SetBytes(rBytes[:]),
+		new(big.Int).SetBytes(sBytes[:]),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err = pub.Verify(data, highSig)
+	if err == nil || ok {
+		t.Fatalf("high-s signature accepted: ok=%v, err=%v", ok, err)
+	}
 }
