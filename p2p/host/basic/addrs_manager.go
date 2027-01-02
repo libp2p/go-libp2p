@@ -443,8 +443,8 @@ func (a *addrsManager) notifyAddrsUpdated(emitter event.Emitter, localAddrsEmitt
 }
 
 // Addrs returns the node's dialable addresses both public and private.
-// If autorelay is enabled and node reachability is private, it returns
-// the node's relay addresses and private network addresses.
+// If autorelay is enabled and node reachability is private, or no public address
+// is known, it returns the node's relay addresses and private network addresses.
 func (a *addrsManager) Addrs() []ma.Multiaddr {
 	a.addrsMx.RLock()
 	addrs := a.getDialableAddrs(a.currentAddrs.localAddrs, a.currentAddrs.reachableAddrs, a.currentAddrs.unreachableAddrs, a.currentAddrs.relayAddrs)
@@ -467,6 +467,10 @@ func (a *addrsManager) getDialableAddrs(localAddrs, reachableAddrs, unreachableA
 		// If we're only using autonatv1, remove public addrs and add relay addrs
 		if len(relayAddrs) > 0 && rch != nil && *rch == network.ReachabilityPrivate {
 			addrs = slices.DeleteFunc(addrs, manet.IsPublicAddr)
+			addrs = append(addrs, relayAddrs...)
+		} else if !slices.ContainsFunc(addrs, manet.IsPublicAddr) {
+			// We may be publicly reachable, but we don't know a public address to
+			// advertise. Others can still reach us through our relays.
 			addrs = append(addrs, relayAddrs...)
 		}
 	}

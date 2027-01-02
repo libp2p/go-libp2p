@@ -233,8 +233,18 @@ func (rf *relayFinder) background(ctx context.Context) {
 }
 
 func (rf *relayFinder) updateAddrs() {
+	rf.setCircuitAddrs(rf.getCircuitAddrs())
+}
+
+// clearAddrs withdraws our relay addresses. It must only be called when the
+// relay finder is stopped.
+func (rf *relayFinder) clearAddrs() {
+	rf.setCircuitAddrs(nil)
+}
+
+func (rf *relayFinder) setCircuitAddrs(addrs []ma.Multiaddr) {
 	oldAddrs := rf.circuitAddrs
-	rf.circuitAddrs = rf.getCircuitAddrs()
+	rf.circuitAddrs = addrs
 
 	if areSortedAddrsDifferent(rf.circuitAddrs, oldAddrs) {
 		log.Debug("relay addresses updated", "addrs", rf.circuitAddrs)

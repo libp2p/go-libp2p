@@ -322,6 +322,34 @@ func TestAddrsManager(t *testing.T) {
 		}, 5*time.Second, 50*time.Millisecond)
 	})
 
+	t.Run("relay addrs used when public without a public addr", func(t *testing.T) {
+		var activated atomic.Bool
+		am := newAddrsManagerTestCase(t, addrsManagerArgs{
+			ObservedAddrsManager: &mockObservedAddrs{
+				AddrsForFunc: func(_ ma.Multiaddr) []ma.Multiaddr {
+					if activated.Load() {
+						return []ma.Multiaddr{publicQUIC}
+					}
+					return nil
+				},
+			},
+			ListenAddrs: func() []ma.Multiaddr { return []ma.Multiaddr{lhquic} },
+		})
+		relayAddr := ma.StringCast("/ip4/1.2.3.4/udp/1/quic-v1/p2p/QmdXGaeGiVA745XorV1jr11RHxB9z4fqykm6xCUPX1aTJo/p2p-circuit")
+		am.PushReachability(network.ReachabilityPublic)
+		am.PushRelay([]ma.Multiaddr{relayAddr})
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			matest.AssertMultiaddrsMatch(collect, []ma.Multiaddr{relayAddr, lhquic}, am.Addrs())
+		}, 5*time.Second, 50*time.Millisecond)
+
+		// The relay addrs go away once there is a public address to advertise.
+		activated.Store(true)
+		am.updateAddrsSync()
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			matest.AssertMultiaddrsMatch(collect, []ma.Multiaddr{publicQUIC, lhquic}, am.Addrs())
+		}, 5*time.Second, 50*time.Millisecond)
+	})
+
 	t.Run("addrs factory gets relay addrs", func(t *testing.T) {
 		relayAddr := ma.StringCast("/ip4/1.2.3.4/udp/1/quic-v1/p2p/QmdXGaeGiVA745XorV1jr11RHxB9z4fqykm6xCUPX1aTJo/p2p-circuit")
 		publicQUIC2 := ma.StringCast("/ip4/1.2.3.4/udp/2/quic-v1")
