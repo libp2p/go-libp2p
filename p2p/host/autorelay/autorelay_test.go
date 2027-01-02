@@ -641,6 +641,40 @@ func TestAutoRelayAddrsEvent(t *testing.T) {
 	}
 }
 
+// TestPublicWithoutPublicAddr checks that a node which is publicly reachable but
+// has no public address to advertise uses relays until it has one.
+func TestPublicWithoutPublicAddr(t *testing.T) {
+	r := newRelay(t)
+	t.Cleanup(func() { r.Close() })
+
+	publicAddr := ma.StringCast("/ip4/1.2.3.4/udp/1234/quic-v1")
+	var hasPublicAddr atomic.Bool
+	h, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"),
+		libp2p.ForceReachabilityPublic(),
+		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{{ID: r.ID(), Addrs: r.Addrs()}}),
+		libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
+			if hasPublicAddr.Load() {
+				return append(addrs, publicAddr)
+			}
+			return addrs
+		}),
+	)
+	require.NoError(t, err)
+	defer h.Close()
+	require.Eventually(t, func() bool { return numRelays(h) == 1 }, 10*time.Second, 50*time.Millisecond)
+
+	// The relay addresses are withdrawn once there is a public address.
+	hasPublicAddr.Store(true)
+	require.Eventually(t, func() bool {
+		return numRelays(h) == 0 && slices.ContainsFunc(h.Addrs(), publicAddr.Equal)
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// And they come back when it is lost.
+	hasPublicAddr.Store(false)
+	require.Eventually(t, func() bool { return numRelays(h) == 1 }, 10*time.Second, 50*time.Millisecond)
+}
+
 // blockingCloseBus wraps an event.Bus and holds Close on the relay finder's
 // connectedness subscription until release is closed. cleanupDisconnectedPeers
 // closes that subscription on its way out, so parking it there pins the
